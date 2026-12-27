@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 3
+          fetch-depth: 6
           persist-credentials: false
       - name: Install dependencies and format changed files
         shell: bash
@@ -53,7 +53,7 @@ jobs:
           env -u UPDATE_EXPECT "${cmd[@]}" 2>&1 | tee "$RUNNER_TEMP/replay.log"
           grep -Eq '1 passed; 0 failed' "$RUNNER_TEMP/replay.log"
           cmp "$RUNNER_TEMP/first.yaml" "$out"
-      - name: Inspect all 37 outputs and verify the patch
+      - name: Inspect all 39 outputs and verify the patch
         shell: bash
         run: |
           set -euo pipefail
@@ -67,20 +67,24 @@ jobs:
           a = test / "input/distinct_on.yaml"
           b = test / "output/distinct_on.yaml"
           newinputs, new, original = read(a), read(b), old(b)
-          assert len(original)==18 and len(new)==len(newinputs)==37
+          assert len(original)==18 and len(new)==len(newinputs)==39
           assert old(a)==newinputs[:18]
           changed = [i+1 for i in range(18) if original[i]!=new[i]]
-          print("37 cases. Changed baseline rows (1-based):", changed)
+          print("39 cases. Changed baseline rows (1-based):", changed)
           for n, (src, dst) in enumerate(zip(newinputs, new), 1):
               assert src["sql"].strip()==dst["sql"].strip(), n
               if n > 18:
                   assert all(dst.get(k) for k in src["expected_outputs"]), (n, dst)
-                  if n in [22,32,33,37]:
+                  if n in [22,32,33,37,39]:
                       assert "must match the leftmost ORDER BY" in dst["planner_error"], (n, dst)
                   print(n, src.get("name",src["sql"].strip()[:65]),src["expected_outputs"])
           expected = {str(a),str(b),"src/frontend/src/binder/select.rs","src/frontend/src/binder/query.rs","src/frontend/src/planner/select.rs"}
           files = subprocess.check_output(["git","diff","--name-only",base,"--","src/frontend"],text=True).splitlines()
           assert set(files)==expected,files
+          if changed:
+              import difflib
+              for n in changed:
+                  print("".join(difflib.unified_diff(str(original[n-1]).splitlines(True),str(new[n-1]).splitlines(True))))
           assert not changed, "Review changes to existing plans"
           PY
           git diff --check "$BASE" -- src/frontend

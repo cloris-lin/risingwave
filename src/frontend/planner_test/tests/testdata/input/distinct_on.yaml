@@ -245,3 +245,15 @@
     from t order by t.v3, v1 desc;
   expected_outputs:
     - planner_error
+- name: an ordinal can select the second of two identical subquery projections
+  sql: |
+    select distinct on (b) exists (select 1) as a, exists (select 1) as b
+    order by 2;
+  expected_outputs:
+    - batch_plan
+- name: a subquery sort expression matches the first projection even when the key names the second
+  sql: |
+    select distinct on (b) exists (select 1) as a, exists (select 1) as b
+    order by exists (select 1);
+  expected_outputs:
+    - planner_error

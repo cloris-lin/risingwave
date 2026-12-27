@@ -376,7 +376,7 @@ impl Binder {
                     .or_else(|| {
                         distinct_matches.iter().find_map(|index| {
                             distinct_entries[*index]
-                                .column_index
+                                .first_match
                                 .or_else(|| distinct_on_order_columns.get(index).copied())
                         })
                     })
