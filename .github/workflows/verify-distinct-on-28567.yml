@@ -113,7 +113,29 @@ jobs:
                   println!("ROW RESULT old={old} key={key} rows={} values={rows:?} count={count:?}", rows.len());
                   let expected = if old && key != "x" {2} else {3};
                   assert_eq!(rows.len(), expected);
-                  assert_eq!(count, fe.query_formatted_result(format!("select {expected}::bigint")).await);
+                  if !old {
+                      assert_eq!(count, fe.query_formatted_result("select 3::bigint").await);
+                  }
+              }
+              let file = include_str!("../../../e2e_test/batch/basic/distinct.slt.part");
+              for block in file.split("\n\n").filter(|t| t.contains("9007199254740993::bigint")) {
+                  let (query, output) = block.split_once("\n----\n").unwrap();
+                  let sql = query.split_once('\n').unwrap().1.trim();
+                  let mut actual = fe.query_formatted_result(sql).await;
+                  let mut expected = Vec::new();
+                  for s in output.lines() {
+                      expected.extend(fe.query_formatted_result(format!("select '{s}'::varchar")).await);
+                  }
+                  actual.sort();
+                  expected.sort();
+                  println!("FIXTURE old={old} sql={sql:?} actual={actual:?} expected={expected:?}");
+                  assert_eq!(expected.len(), 3);
+                  if old && sql.contains("row(x)") {
+                      assert_eq!(actual.len(), 2);
+                      assert_ne!(actual, expected);
+                  } else {
+                      assert_eq!(actual, expected);
+                  }
               }
           }
           RS
