@@ -76,3 +76,12 @@ select count(*) from (
 ) as u;
 ----
 3
+
+query I
+select count(*) from (
+    select distinct on (row(x)) row(x)
+    from (values (9007199254740992::bigint), (9007199254740993::bigint)) as t(x)
+    union all select row(0::double precision)
+) as u;
+----
+3
