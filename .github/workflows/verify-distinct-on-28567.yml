@@ -1,0 +1,129 @@
+name: Verify DISTINCT ON with subqueries
+on:
+  push:
+    branches: ['verify/distinct-on-28567-review']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  planner:
+    if: github.repository == 'cloris-lin/risingwave'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '5'
+      CARGO_TERM_COLOR: never
+      BASE: 1eab1415d391f660ab28c83ff3ef045fb689ff0a
+      TESTDIR: src/frontend/planner_test/tests/testdata
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 12
+          persist-credentials: false
+      - name: Install dependencies and format changed files
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h . "$RUNNER_TEMP"
+          nproc
+          free -h
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends protobuf-compiler libprotobuf-dev lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
+          protoc --version
+          for t in timestamp duration any wrappers; do test -s "/usr/include/google/protobuf/$t.proto"; done
+          protoc -I /usr/include -I src/connector/codec/tests/test_data --descriptor_set_out="$RUNNER_TEMP/check.pb" src/connector/codec/tests/test_data/all-types.proto
+          rustup toolchain install nightly-2026-11-23 --profile minimal --component rustfmt
+          rustc --version
+          rustfmt --edition 2024 src/frontend/src/binder/{select,query}.rs src/frontend/src/planner/select.rs
+          rustfmt --edition 2024 --check src/frontend/src/binder/{select,query}.rs src/frontend/src/planner/select.rs
+          git diff --check "$BASE" -- src/frontend
+          git diff --stat "$BASE" -- src/frontend
+      - uses: actions/cache/restore@v4
+        id: rustcache
+        with:
+          path: target
+          key: rw28567-linux-amd64-locked-${{ hashFiles('Cargo.lock', 'rust-toolchain', '.cargo/config.toml') }}
+      - name: Regenerate plans and run again with UPDATE_EXPECT unset
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$TESTDIR/output/distinct_on.yaml"
+          cmd=(cargo test --locked -j4 -p risingwave_planner_test --test planner_test_runner -- --exact distinct_on)
+          echo "UPDATE_EXPECT=1 ${cmd[*]}"
+          UPDATE_EXPECT=1 "${cmd[@]}" 2>&1 | tee "$RUNNER_TEMP/update.log"
+          grep -Eq '1 passed; 0 failed' "$RUNNER_TEMP/update.log"
+          git diff --quiet "$BASE" -- "$out" && { echo "No plans updated"; exit 1; }
+          cp "$out" "$RUNNER_TEMP/first.yaml"
+          echo "env -u UPDATE_EXPECT ${cmd[*]}"
+          env -u UPDATE_EXPECT "${cmd[@]}" 2>&1 | tee "$RUNNER_TEMP/replay.log"
+          grep -Eq '1 passed; 0 failed' "$RUNNER_TEMP/replay.log"
+          cmp "$RUNNER_TEMP/first.yaml" "$out"
+      - name: Inspect all 42 outputs and verify the patch
+        shell: bash
+        run: |
+          set -euo pipefail
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+          import yaml, subprocess, os
+          test = Path(os.environ['TESTDIR'])
+          base = os.environ["BASE"]
+          read = lambda p: yaml.safe_load(p.read_text())
+          old = lambda p: yaml.safe_load(subprocess.check_output(["git","show",base+":"+str(p)]))
+          a = test / "input/distinct_on.yaml"
+          b = test / "output/distinct_on.yaml"
+          newinputs, new, original = read(a), read(b), old(b)
+          assert len(original)==18 and len(new)==len(newinputs)==42
+          assert old(a)==newinputs[:18]
+          prior = yaml.safe_load(subprocess.check_output(["git","show","e13e3ca82e61bd0b81c1af27a2d76be6776ff4f8:"+str(b)]))
+          assert len(prior)==39 and prior==new[:39], "Prior 39 cases changed"
+          print("All 39 previous plans unchanged")
+          for row in new[39:]:
+              print(row)
+          assert "correlated subquery in HAVING or SELECT with agg" in new[41]["planner_error"]
+          changed = [i+1 for i in range(18) if original[i]!=new[i]]
+          print("42 cases. Changed baseline rows (1-based):", changed)
+          for n, (src, dst) in enumerate(zip(newinputs, new), 1):
+              assert src["sql"].strip()==dst["sql"].strip(), n
+              if n > 18:
+                  assert all(dst.get(k) for k in src["expected_outputs"]), (n, dst)
+                  if n in [22,32,33,37,39]:
+                      assert "must match the leftmost ORDER BY" in dst["planner_error"], (n, dst)
+                  print(n, src.get("name",src["sql"].strip()[:65]),src["expected_outputs"])
+          expected = {str(a),str(b),"src/frontend/src/binder/select.rs","src/frontend/src/binder/query.rs","src/frontend/src/planner/select.rs"}
+          files = subprocess.check_output(["git","diff","--name-only",base,"--","src/frontend"],text=True).splitlines()
+          assert set(files)==expected,files
+          if changed:
+              import difflib
+              for n in changed:
+                  print("".join(difflib.unified_diff(str(original[n-1]).splitlines(True),str(new[n-1]).splitlines(True))))
+          assert not changed, "Review changes to existing plans"
+          PY
+          git diff --check "$BASE" -- src/frontend
+          git diff --stat "$BASE" -- src/frontend
+          git diff "$BASE" -- src/frontend > risingwave-28567-with-output.patch
+          git apply --reverse --check risingwave-28567-with-output.patch
+          sha256sum risingwave-28567-with-output.patch
+          for f in src/frontend/src/binder/{query,select}.rs src/frontend/src/planner/select.rs "$TESTDIR"/{input,output}/distinct_on.yaml; do
+            echo "VALIDATED $f $(git hash-object "$f")"
+            if ! git diff --quiet HEAD -- "$f"; then
+              printf 'GENERATED %s\n' "$f"
+              sed 's/^/|/' "$f"
+              echo 'END GENERATED'
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: risingwave-28567-verified
+          path: risingwave-28567-with-output.patch
+          if-no-files-found: error
+      - uses: actions/cache/save@v4
+        if: failure() && steps.rustcache.outcome == 'success' && steps.rustcache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: target
+          key: ${{ steps.rustcache.outputs.cache-primary-key }}
+      - if: always()
+        run: df -h . && du -sh target ~/.cargo || true

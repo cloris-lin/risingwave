@@ -257,3 +257,20 @@
     order by exists (select 1);
   expected_outputs:
     - planner_error
+- name: a volatile distinct key shares its hidden sort column
+  sql: |
+    select distinct on (random()) 1 order by random();
+  expected_outputs:
+    - batch_plan
+- name: a volatile distinct key is evaluated once per input row
+  sql: |
+    create table t (x int);
+    select distinct on (floor(random() * 2)) floor(random() * 2) from t;
+  expected_outputs:
+    - logical_plan
+- name: a correlation only in a distinct key is detected under an aggregate
+  sql: |
+    create table t (a int, x int);
+    select count(*), (select distinct on (exists (select 1 where t.x = 1)) 1) from t;
+  expected_outputs:
+    - planner_error
