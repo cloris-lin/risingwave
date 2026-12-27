@@ -1,0 +1,37 @@
+name: Check DISTINCT ON column identity against PostgreSQL
+on:
+  push:
+    branches: ['verify/distinct-on-reference-28567']
+permissions: {}
+jobs:
+  compare:
+    if: github.repository == 'cloris-lin/risingwave'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Check visible columns and repeated subqueries
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$(pg_config --bindir):$PATH"
+          export PGHOST="$RUNNER_TEMP" PGDATA="$RUNNER_TEMP/pg" PGDATABASE=postgres
+          initdb --no-locale --auth-local=peer --auth-host=reject > /dev/null
+          pg_ctl -o "-c listen_addresses='' -k $PGHOST" -l "$RUNNER_TEMP/pglog" -w start
+          trap 'pg_ctl -m fast -w stop' EXIT
+          python3 - <<'PY'
+          from subprocess import run
+          def check(sql):
+              p=run(['psql','-XAt','-v','ON_ERROR_STOP=1','-c',sql],capture_output=True,text=True)
+              if p.returncode:
+                  assert 'must match initial ORDER BY expressions' in p.stderr, p.stderr
+              print('ACCEPT' if not p.returncode else 'REJECT',sql,p.stdout.strip())
+          check("select version()")
+          for cols, key, rel in [
+              ('exists(select 1) as a, exists(select 1) as b','exists(select 1)',''),
+              ('t.v3 as a, t.v3 as b','t.v3','from (values (1)) as t(v3)')]:
+              for distinct in ('a','b','2',key):
+                  for order in ('1','2','b',key):
+                      check(f'select distinct on ({distinct}) {cols} {rel} order by {order}')
+          for distinct,order in [('t.v3','2'),('z','3'),('z','t.v3')]:
+              check(f'select distinct on ({distinct}) t.v1, t.v3, t.v3 as z from (values (1,2,3),(4,5,3)) as t(v1,v2,v3) order by {order}, v1 desc')
+          PY
