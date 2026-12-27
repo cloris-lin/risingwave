@@ -21,7 +21,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 6
+          fetch-depth: 12
           persist-credentials: false
       - name: Install dependencies and format changed files
         shell: bash
@@ -31,13 +31,21 @@ jobs:
           nproc
           free -h
           sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends protobuf-compiler lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends protobuf-compiler libprotobuf-dev lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
+          protoc --version
+          for t in timestamp duration any wrappers; do test -s "/usr/include/google/protobuf/$t.proto"; done
+          protoc -I /usr/include -I src/connector/codec/tests/test_data --descriptor_set_out="$RUNNER_TEMP/check.pb" src/connector/codec/tests/test_data/all-types.proto
           rustup toolchain install nightly-2026-11-23 --profile minimal --component rustfmt
           rustc --version
           rustfmt --edition 2024 src/frontend/src/binder/{select,query}.rs src/frontend/src/planner/select.rs
           rustfmt --edition 2024 --check src/frontend/src/binder/{select,query}.rs src/frontend/src/planner/select.rs
           git diff --check "$BASE" -- src/frontend
           git diff --stat "$BASE" -- src/frontend
+      - uses: actions/cache/restore@v4
+        id: rustcache
+        with:
+          path: target
+          key: rw28567-linux-amd64-locked-${{ hashFiles('Cargo.lock', 'rust-toolchain', '.cargo/config.toml') }}
       - name: Regenerate plans and run again with UPDATE_EXPECT unset
         shell: bash
         run: |
@@ -105,5 +113,11 @@ jobs:
           name: risingwave-28567-verified
           path: risingwave-28567-with-output.patch
           if-no-files-found: error
+      - uses: actions/cache/save@v4
+        if: failure() && steps.rustcache.outcome == 'success' && steps.rustcache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: target
+          key: ${{ steps.rustcache.outputs.cache-primary-key }}
       - if: always()
         run: df -h . && du -sh target ~/.cargo || true
