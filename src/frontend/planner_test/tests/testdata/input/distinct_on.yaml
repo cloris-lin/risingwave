@@ -275,3 +275,17 @@
     select count(*), (select distinct on (exists (select 1 where t.x = 1)) 1) from t;
   expected_outputs:
     - planner_error
+- name: distinct on keeps bigint keys separate before union all coerces them to double
+  sql: |
+    select distinct on (x) x
+    from (values (9007199254740992::bigint), (9007199254740993::bigint)) as t(x)
+    union all select 0::double precision;
+  expected_outputs:
+    - logical_plan
+    - batch_plan
+- name: a coerced volatile distinct key on the right of union all is evaluated once
+  sql: |
+    select 0::double precision
+    union all select distinct on (1) floor(random() * 2)::bigint;
+  expected_outputs:
+    - logical_plan
