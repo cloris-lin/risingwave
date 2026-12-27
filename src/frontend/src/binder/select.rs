@@ -240,6 +240,18 @@ impl BoundDistinct {
     pub const fn is_distinct(&self) -> bool {
         matches!(self, Self::Distinct)
     }
+
+    /// Make `DISTINCT ON` keys that share output column `index` use their own expression,
+    /// because that column is about to be replaced by a cast.
+    pub(super) fn unshare_column(&mut self, index: usize) {
+        if let Self::DistinctOn(entries) = self {
+            for entry in entries {
+                if entry.column_index == Some(index) {
+                    entry.column_index = None;
+                }
+            }
+        }
+    }
 }
 
 impl Binder {

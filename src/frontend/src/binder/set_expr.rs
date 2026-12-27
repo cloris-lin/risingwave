@@ -194,6 +194,13 @@ impl Binder {
                     ))
                     .into());
                 };
+                // `DISTINCT ON` runs before the set operation, so it must not use a cast column.
+                if l_select.schema.fields[i].data_type != column_type {
+                    l_select.distinct.unshare_column(i);
+                }
+                if r_select.schema.fields[i].data_type != column_type {
+                    r_select.distinct.unshare_column(i);
+                }
                 l_select.schema.fields[i].data_type = column_type.clone();
                 r_select.schema.fields[i].data_type = column_type;
             }
