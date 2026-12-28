@@ -1,0 +1,157 @@
+name: Verify 49 DISTINCT ON cases and GROUP BY aliases
+on:
+  push:
+    branches: ['verify/distinct-on-28567-alias-49']
+permissions:
+  contents: read
+jobs:
+  planner:
+    if: github.repository == 'cloris-lin/risingwave'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '5'
+      CARGO_TERM_COLOR: never
+      BASE: 8032c48a3a1c7dfeac0d5adb527ada8f49f1d932
+      TESTDIR: src/frontend/planner_test/tests/testdata
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 12
+          persist-credentials: false
+      - name: Install dependencies and format changed files
+        shell: bash
+        run: |
+          set -euo pipefail
+          df -h . "$RUNNER_TEMP"
+          nproc
+          free -h
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends protobuf-compiler libprotobuf-dev lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
+          protoc --version
+          for t in timestamp duration any wrappers; do test -s "/usr/include/google/protobuf/$t.proto"; done
+          protoc -I /usr/include -I src/connector/codec/tests/test_data --descriptor_set_out="$RUNNER_TEMP/check.pb" src/connector/codec/tests/test_data/all-types.proto
+          rustup toolchain install nightly-2026-11-23 --profile minimal --component rustfmt
+          rustc --version
+          rustfmt --edition 2024 src/frontend/src/binder/{select,query}.rs src/frontend/src/planner/select.rs
+          rustfmt --edition 2024 --check src/frontend/src/binder/{select,query}.rs src/frontend/src/planner/select.rs
+          git diff --check "$BASE" -- src/frontend e2e_test/batch/basic/distinct.slt.part
+          git diff --stat "$BASE" -- src/frontend e2e_test/batch/basic/distinct.slt.part
+      - uses: actions/cache/restore@v4
+        id: rustcache
+        with:
+          path: target
+          key: rw28567-linux-amd64-locked-${{ hashFiles('Cargo.lock', 'rust-toolchain', '.cargo/config.toml') }}
+      - name: Regenerate and recheck all 49 plans and verify both alias positions
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$TESTDIR/output/distinct_on.yaml"
+          UPDATE_EXPECT=1 cargo test --locked -j4 -p risingwave_planner_test --test planner_test_runner -- --exact distinct_on
+          cp "$out" "$RUNNER_TEMP/verified.yaml"
+          env -u UPDATE_EXPECT cargo test --locked -j4 -p risingwave_planner_test --test planner_test_runner -- --exact distinct_on
+          cmp "$out" "$RUNNER_TEMP/verified.yaml"
+          /usr/bin/python3 - <<'PY'
+          import yaml, os, subprocess
+          from pathlib import Path
+          p = Path(os.environ["TESTDIR"])
+          a, b = p / "input/distinct_on.yaml", p / "output/distinct_on.yaml"
+          before = subprocess.check_output(["git","show",os.environ["BASE"]+":"+str(b)])
+          rows = yaml.safe_load(b.read_bytes())
+          src = yaml.safe_load(a.read_bytes())
+          for row in rows[47:]:
+              print("ROW PLAN", row)
+          assert len(rows) == len(src) == 49
+          assert len(yaml.safe_load(before)) == 47
+          assert b.read_bytes().startswith(before)
+          for x,y in zip(src,rows):
+              assert x["sql"].strip()==y["sql"].strip()
+          for key in ("logical_plan", "batch_plan"):
+              assert "Float64" in rows[45][key]
+              assert rows[46][key].count("Random") == 1
+          assert "group_key: [t.y]" in rows[47]["logical_plan"]
+          assert "order: [t.y ASC]" in rows[47]["logical_plan"]
+          assert "group_key: [t.y, t.x]" in rows[48]["logical_plan"]
+          print("49 cases, all 47 previous plans unchanged, validated DISTINCT ON and GROUP BY aliases")
+          PY
+          git diff --check "$BASE" -- src/frontend e2e_test/batch/basic/distinct.slt.part
+          for f in e2e_test/batch/basic/distinct.slt.part src/frontend/src/binder/{query,select}.rs src/frontend/src/planner/select.rs "$TESTDIR"/{input,output}/distinct_on.yaml; do
+            echo "VALIDATED $f $(git hash-object "$f")"
+            if ! git diff --quiet HEAD -- "$f"; then
+              printf 'GENERATED %s\n' "$f"
+              git diff --no-color HEAD -- "$f"
+              echo 'END GENERATED'
+            fi
+          done
+      - name: Check actual results of both alias queries and the set operation cases
+        shell: bash
+        env:
+          RUST_MIN_STACK: '16777216'
+        run: |
+          set -euo pipefail
+          mkdir -p src/frontend/tests
+          cat > src/frontend/tests/review_rows.rs <<'RS'
+          #![feature(used_with_arg)]
+          risingwave_expr_impl::enable!();
+          risingwave_batch_executors::enable!();
+          use risingwave_frontend::{test_utils::LocalFrontend, FrontendOpts};
+
+          #[tokio::test]
+          async fn alias_positions() {
+              let fe = LocalFrontend::new(FrontendOpts::default()).await;
+              let data = "(values (3,10), (1,10), (1,10), (1,20)) as t(x,y)";
+              let distinct = fe.query_formatted_result(format!("select distinct on (b) x + 1, y as b from {data} order by 2, 1")).await;
+              let grouped = fe.query_formatted_result(format!("select x + 1, y as b from {data} group by b, x order by 2, 1")).await;
+              println!("ALIAS RESULTS distinct={distinct:?} grouped={grouped:?}");
+              assert_eq!(distinct.len(), 2);
+              assert_eq!(grouped.len(), 3);
+              assert_eq!(distinct, fe.query_formatted_result("select * from (values (2,10), (2,20)) as u(a,b) order by 2,1").await);
+              assert_eq!(grouped, fe.query_formatted_result("select * from (values (2,10), (4,10), (2,20)) as u(a,b) order by 2,1").await);
+          }
+
+          #[tokio::test]
+          async fn row_union() {
+              let fe = LocalFrontend::new(FrontendOpts::default()).await;
+              let old = std::env::var_os("CHECK_OLD").is_some();
+              let data = "(values (9007199254740992::bigint), (9007199254740993::bigint)) as t(x)";
+              for (key, zero) in [
+                  ("x","0::double precision"),
+                  ("row(x)","row(0::double precision)"),
+                  ("row(row(x))","row(row(0::double precision))"),
+              ] {
+                  let sql = format!("select distinct on ({key}) {key} from {data} union all select {zero}");
+                  let rows = fe.query_formatted_result(&sql).await;
+                  let count = fe.query_formatted_result(format!("select count(*) from ({sql}) as u")).await;
+                  println!("ROW RESULT old={old} key={key} rows={} values={rows:?} count={count:?}", rows.len());
+                  let expected = if old && key != "x" {2} else {3};
+                  assert_eq!(rows.len(), expected);
+                  if !old {
+                      assert_eq!(count, fe.query_formatted_result("select 3::bigint").await);
+                  }
+              }
+              let file = include_str!("../../../e2e_test/batch/basic/distinct.slt.part");
+              for block in file.split("\n\n").filter(|t| t.contains("9007199254740993::bigint")) {
+                  let (query, output) = block.split_once("\n----\n").unwrap();
+                  let sql = query.split_once('\n').unwrap().1.trim();
+                  let mut actual = fe.query_formatted_result(sql).await;
+                  let mut expected = Vec::new();
+                  for s in output.lines() {
+                      expected.extend(fe.query_formatted_result(format!("select '{s}'::varchar")).await);
+                  }
+                  actual.sort();
+                  expected.sort();
+                  println!("FIXTURE old={old} sql={sql:?} actual={actual:?} expected={expected:?}");
+                  assert_eq!(expected.len(), 3);
+                  if old && sql.contains("row(x)") {
+                      assert_eq!(actual.len(), 2);
+                      assert_ne!(actual, expected);
+                  } else {
+                      assert_eq!(actual, expected);
+                  }
+              }
+          }
+          RS
+          cargo test --locked -j4 -p risingwave_frontend --test review_rows -- --nocapture --test-threads=1
