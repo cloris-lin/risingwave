@@ -43,32 +43,28 @@ jobs:
         with:
           path: target
           key: rw-22013-v1-linux-amd64
-      - name: Run window function correctness tests
+      - name: Regression for cached, extended and evicted sessions
         run: |
-          cargo test --locked -p risingwave_expr_impl --lib window_function | tee "$RUNNER_TEMP/tests.log"
-          grep -Eq '[1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/tests.log"
-          grep -F 'test_session_cached_output_counted_in_heap_size ... ok' "$RUNNER_TEMP/tests.log"
-          grep -F 'test_session_equal_lengths_and_skipped_outputs ... ok' "$RUNNER_TEMP/tests.log"
-      - name: Benchmark identical MIN frames on the parent and the change
-        run: |
-          path=src/expr/impl/src/window_function/aggregate.rs
-          buffer=src/expr/impl/src/window_function/buffer.rs
-          cp "$path" "$RUNNER_TEMP/after.rs"
-          cp "$buffer" "$RUNNER_TEMP/buffer.rs"
-          restore() { cp "$RUNNER_TEMP/after.rs" "$path"; cp "$RUNNER_TEMP/buffer.rs" "$buffer"; }
-          trap restore EXIT
-          git show "$BASE:$path" | sed '/^#\[cfg(test)\]/,$d' > "$path"
-          sed -n '/^#\[cfg(test)\]/,$p' "$RUNNER_TEMP/after.rs" >> "$path"
-          git show "$BASE:$buffer" > "$buffer"
-          echo "Baseline"
-          cargo test --locked -p risingwave_expr_impl --lib bench_session_min -- --bench | tee "$RUNNER_TEMP/base.log"
-          grep 'ns/iter' "$RUNNER_TEMP/base.log"
-          restore
-          echo "Candidate"
-          cargo test --locked -p risingwave_expr_impl --lib bench_session_min -- --bench | tee "$RUNNER_TEMP/candidate.log"
-          grep 'ns/iter' "$RUNNER_TEMP/candidate.log"
-      - name: Run the expression library tests
+          cargo test --locked -p risingwave_expr_impl --lib window_function | tee "$RUNNER_TEMP/window.log"
+          grep -F 'test_session_aggregate_skips_recomputation ... ok' "$RUNNER_TEMP/window.log"
+          grep -F 'test_session_cached_output_counted_in_heap_size ... ok' "$RUNNER_TEMP/window.log"
+      - name: Run every expression implementation test
         run: cargo test --locked -p risingwave_expr_impl --lib
+      - name: Verify the regression test detects an intentionally bypassed cache
+        run: |
+          file=src/expr/impl/src/window_function/aggregate.rs
+          cp "$file" "$RUNNER_TEMP/tested.rs"
+          trap 'cp "$RUNNER_TEMP/tested.rs" "$file"' EXIT
+          test "$(grep -Fc '&& *cached_len == len' "$file")" = 1
+          sed -i 's/\&\& \*cached_len == len/\&\& *cached_len == len \&\& false/' "$file"
+          if cargo test --locked -p risingwave_expr_impl --lib test_session_aggregate_skips_recomputation > "$RUNNER_TEMP/negative.log" 2>&1; then
+            echo "cache regression was not detected"
+            exit 1
+          fi
+          grep -F 'test_session_aggregate_skips_recomputation ... FAILED' "$RUNNER_TEMP/negative.log"
+          grep -E 'left: 3$' "$RUNNER_TEMP/negative.log"
+          grep -E 'right: 2$' "$RUNNER_TEMP/negative.log"
+          echo 'Negative control detected recomputation at the first cache hit, as expected.'
       - name: Preserve generated changes and show checked files
         if: always()
         run: |
