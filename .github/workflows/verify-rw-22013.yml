@@ -47,6 +47,7 @@ jobs:
         run: |
           cargo test --locked -p risingwave_expr_impl --lib window_function | tee "$RUNNER_TEMP/tests.log"
           grep -Eq '[1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/tests.log"
+          grep -F 'test_session_cached_output_counted_in_heap_size ... ok' "$RUNNER_TEMP/tests.log"
           grep -F 'test_session_equal_lengths_and_skipped_outputs ... ok' "$RUNNER_TEMP/tests.log"
       - name: Benchmark identical MIN frames on the parent and the change
         run: |
