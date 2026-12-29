@@ -45,7 +45,7 @@ jobs:
           key: rw-19623-v1-linux-amd64
       - name: Confirm dependency isolation and both protobuf test suites
         run: |
-          cargo tree --locked -p risingwave_expr_impl --prefix none > "$RUNNER_TEMP/deps"
+          cargo tree --locked -p risingwave_common -p risingwave_expr -p risingwave_expr_impl --prefix none > "$RUNNER_TEMP/deps"
           grep '^risingwave_pb_shared ' "$RUNNER_TEMP/deps"
           if grep '^risingwave_pb ' "$RUNNER_TEMP/deps"; then exit 1; fi
           cargo test --locked -p risingwave_pb_shared -p risingwave_pb --lib
@@ -71,6 +71,10 @@ jobs:
         run: cargo check --locked -p risingwave_frontend -p risingwave_stream
       - name: Check expression bench targets with the shared protobuf crate
         run: cargo check --locked -p risingwave_expr_impl --benches
+      - name: Test the expression crates using the shared generated types
+        run: |
+          cargo check --locked -p risingwave_common --no-default-features
+          cargo test --locked -p risingwave_expr -p risingwave_expr_impl --lib
       - name: Preserve generated changes and show checked files
         if: always()
         run: |

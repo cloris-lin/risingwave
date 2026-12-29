@@ -21,7 +21,6 @@ serde = { workspace = true }
 strum = { version = "0.28", features = ["derive"] }
 tonic = { workspace = true }
 tonic-prost = "0.14"
-tracing = "0.1"
 
 [target.'cfg(not(madsim))'.dependencies]
 workspace-hack = { path = "../workspace-hack" }

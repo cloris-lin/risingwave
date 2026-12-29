@@ -14447,7 +14447,6 @@ dependencies = [
  "serde",
  "strum 0.28.0",
  "tonic-prost",
- "tracing",
  "walkdir 3.1.0",
  "workspace-hack",
 ]
