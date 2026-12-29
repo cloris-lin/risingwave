@@ -47,23 +47,22 @@ jobs:
         id: exec
         run: |
           cargo test --locked -p risingwave_stream --lib stateless_hash_agg -- --nocapture | tee "$RUNNER_TEMP/stream.log"
-          grep -Eq '[1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/stream.log"
-      - name: Generate and verify grouped streaming plans
+          grep -F '5 passed; 0 failed' "$RUNNER_TEMP/stream.log"
+      - name: Replay grouped streaming plans with existing snapshots
         if: success() || failure() && steps.exec.outcome == 'failure'
         run: |
           cmd=(cargo test --locked -p risingwave_planner_test --test planner_test_runner -- --exact agg)
-          UPDATE_EXPECT=1 "${cmd[@]}"
           env -u UPDATE_EXPECT "${cmd[@]}" | tee "$RUNNER_TEMP/replay.log"
           grep -F '1 passed; 0 failed' "$RUNNER_TEMP/replay.log"
           /usr/bin/python3 - <<'PY'
           import os, subprocess, yaml, pathlib
           out=pathlib.Path(os.environ['TESTDIR'])/'output/agg.yaml'
-          old=yaml.safe_load(subprocess.check_output(['git','show','HEAD:'+str(out)]))
+          old=yaml.safe_load(subprocess.check_output(['git','show',os.environ['BASE']+':'+str(out)]))
           got=yaml.safe_load(out.read_text())
           print('Plans:',len(got), 'old changes:',[i for i,(a,b) in enumerate(zip(old,got)) if a!=b])
           a,b=[case['stream_plan'] for case in got[-2:]]
           print(a,b,sep='\n')
-          assert len(got)==len(old)+2
+          assert len(got)==len(old)+2 and got[:-2]==old
           assert 'StreamStatelessHashAgg' in a and 'StreamExchange' in a and 'StreamHashAgg' in a
           assert 'StreamStatelessHashAgg' not in b
           PY

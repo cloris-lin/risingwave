@@ -107,10 +107,12 @@ impl TryToStreamPb for StreamStatelessHashAgg {
             .iter()
             .map(|call| call.to_protobuf_checked_pure(self.input().stream_kind().is_retract()))
             .collect::<crate::error::Result<Vec<_>>>()?;
-        Ok(PbNodeBody::StatelessHashAgg(Box::new(StatelessHashAggNode {
-            group_key: self.group_key().to_vec_as_u32(),
-            agg_calls,
-        })))
+        Ok(PbNodeBody::StatelessHashAgg(Box::new(
+            StatelessHashAggNode {
+                group_key: self.group_key().to_vec_as_u32(),
+                agg_calls,
+            },
+        )))
     }
 }
 
