@@ -66,7 +66,7 @@ jobs:
           db.autocommit=True
           cur=db.cursor()
           cur.execute('SET RW_IMPLICIT_FLUSH TO true')
-          for name in ["e2e_test/batch/grouping_sets/grouping_sets.slt","e2e_test/batch/over_window/session/mod.slt.part"]:
+          for name in ["e2e_test/batch/grouping_sets/grouping_sets.slt","e2e_test/batch/over_window/session/mod.slt.part","e2e_test/streaming/aggregate/stateless_two_phase_group_agg.slt"]:
               done=0
               print(name)
               for case in pathlib.Path(name).read_text().strip().split('\n\n'):
@@ -94,7 +94,34 @@ jobs:
                   else: raise AssertionError(tag)
                   done+=1
               print('MATCHED',done,'SQL cases',name)
-              assert done>=8
+              assert done=={'grouping_sets.slt':9, 'mod.slt.part':10, 'stateless_two_phase_group_agg.slt':18}[pathlib.Path(name).name]
+          cur.execute('CREATE TABLE auction_bids (d int, price int) APPEND ONLY')
+          cur.execute('SET RW_FORCE_TWO_PHASE_AGG TO true')
+          query = 'SELECT d, count(*) AS total, count(*) FILTER (WHERE price < 10000) AS low, sum(price) AS s FROM auction_bids GROUP BY d'
+          cur.execute('EXPLAIN CREATE MATERIALIZED VIEW daily AS '+query)
+          plan='\n'.join(row[0] for row in cur.fetchall())
+          print(plan)
+          assert 'StreamStatelessHashAgg' in plan
+          cur.execute('CREATE MATERIALIZED VIEW daily AS '+query)
+          import collections
+          expected=collections.defaultdict(lambda:[0,0,0])
+          for offset in [0, 4096, 8192, 12288]:
+              rows=[]
+              for i in range(offset, offset+4096):
+                  d=(1+i//10%31) if i%10==0 else 0
+                  v=(i*7919)%100000
+                  rows.append((d,v))
+                  expected[d][0]+=1
+                  expected[d][1]+=int(v<10000)
+                  expected[d][2]+=v
+              cur.execute('INSERT INTO auction_bids VALUES '+','.join('(%s,%s)'%(k,v) for k,v in rows))
+              cur.execute('FLUSH')
+              cur.execute('SELECT d,total,low,s FROM daily ORDER BY d')
+              result=cur.fetchall()
+              assert result==[(k,*v) for k,v in sorted(expected.items())],result[:5]
+              print('Matched all',len(result),'groups at',offset+4096,'rows')
+          cur.execute('DROP MATERIALIZED VIEW daily')
+          cur.execute('DROP TABLE auction_bids')
           PY
       - name: Preserve generated changes and show checked files
         if: always()

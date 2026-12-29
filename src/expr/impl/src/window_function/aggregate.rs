@@ -74,19 +74,18 @@ pub(super) fn new(call: &WindowFuncCall) -> Result<BoxedWindowState> {
                 .get(*kind, &arg_data_types, &call.return_type)
                 .expect("the agg func must exist");
             let agg_func = agg_func_sig.build_aggregate(&agg_call)?;
-            let (agg_impl, enable_delta) =
-                if matches!(call.frame.bounds, FrameBounds::Session(_))
-                    && call.frame.exclusion.is_no_others()
-                {
-                    // A session changes as a whole. Avoid materializing inserts and
-                    // retractions for all of its rows at each session boundary.
-                    (AggImpl::Session(agg_func, None), false)
-                } else if agg_func_sig.is_retractable() && call.frame.exclusion.is_no_others() {
-                    let init_state = agg_func.create_state()?;
-                    (AggImpl::Incremental(agg_func, init_state), true)
-                } else {
-                    (AggImpl::Full(agg_func), false)
-                };
+            let (agg_impl, enable_delta) = if matches!(call.frame.bounds, FrameBounds::Session(_))
+                && call.frame.exclusion.is_no_others()
+            {
+                // A session changes as a whole. Avoid materializing inserts and
+                // retractions for all of its rows at each session boundary.
+                (AggImpl::Session(agg_func, None), false)
+            } else if agg_func_sig.is_retractable() && call.frame.exclusion.is_no_others() {
+                let init_state = agg_func.create_state()?;
+                (AggImpl::Incremental(agg_func, init_state), true)
+            } else {
+                (AggImpl::Full(agg_func), false)
+            };
             (agg_impl, enable_delta)
         }
         AggType::UserDefined(_) => {
@@ -304,7 +303,10 @@ enum AggImpl {
     Incremental(#[educe(Debug(ignore))] BoxedAggregateFunction, AggImplState),
     Full(#[educe(Debug(ignore))] BoxedAggregateFunction),
     /// The outer option distinguishes a cached SQL NULL from an empty cache.
-    Session(#[educe(Debug(ignore))] BoxedAggregateFunction, Option<(usize, Datum)>),
+    Session(
+        #[educe(Debug(ignore))] BoxedAggregateFunction,
+        Option<(usize, Datum)>,
+    ),
     Shortcut(Shortcut),
 }
 
@@ -385,10 +387,14 @@ mod tests {
     use super::*;
 
     fn session(kind: PbAggKind, exclusion: FrameExclusion) -> BoxedWindowState {
+        typed_session(kind, exclusion, DataType::Int64)
+    }
+
+    fn typed_session(kind: PbAggKind, exclusion: FrameExclusion, ty: DataType) -> BoxedWindowState {
         let call = WindowFuncCall {
             kind: WindowFuncKind::Aggregate(kind.into()),
-            return_type: DataType::Int64,
-            args: AggArgs::from_iter([(DataType::Int64, 0)]),
+            return_type: ty.clone(),
+            args: AggArgs::from_iter([(ty, 0)]),
             ignore_nulls: false,
             frame: Frame {
                 bounds: FrameBounds::Session(SessionFrameBounds {
@@ -465,6 +471,38 @@ mod tests {
         assert_eq!(slide(&mut state), 20);
         assert_eq!(slide(&mut state), 10);
         assert!(state.slide().unwrap().0.is_none());
+    }
+
+    #[test]
+    fn test_session_cached_output_counted_in_heap_size() {
+        let mut cached = typed_session(PbAggKind::Min, FrameExclusion::NoOthers, DataType::Varchar);
+        let mut uncached = typed_session(
+            PbAggKind::Min,
+            FrameExclusion::CurrentRow,
+            DataType::Varchar,
+        );
+        let value = ScalarImpl::from("cached text");
+        for state in [&mut cached, &mut uncached] {
+            for order in [1_i64, 2, 10] {
+                let key = StateKey {
+                    order_key: memcmp_encoding::encode_value(
+                        Some(ScalarImpl::from(order)),
+                        OrderType::ascending(),
+                    )
+                    .unwrap(),
+                    pk: OwnedRow::new(vec![Some(ScalarImpl::from(order))]).into(),
+                };
+                state.append(key, smallvec![Some(value.clone())]);
+            }
+            assert_eq!(state.slide().unwrap().0, Some(value.clone()));
+        }
+        assert_eq!(
+            cached.estimated_heap_size(),
+            uncached.estimated_heap_size() + value.estimated_heap_size()
+        );
+        cached.slide_no_output().unwrap();
+        uncached.slide_no_output().unwrap();
+        assert_eq!(cached.estimated_heap_size(), uncached.estimated_heap_size());
     }
 
     #[test]

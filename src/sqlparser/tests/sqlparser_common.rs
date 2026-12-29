@@ -1141,6 +1141,26 @@ fn parse_select_group_by_parenthesized_list_and_row() {
 }
 
 #[test]
+fn parse_select_group_by_row_equality_is_context_specific() {
+    let parse = |sql: &str| parse_sql_statements(sql).unwrap();
+    assert_ne!(
+        parse("SELECT a FROM t GROUP BY (a, b)"),
+        parse("SELECT a FROM t GROUP BY ROW(a, b)"),
+    );
+    // DISTINCT ON uses syntax to match ORDER BY keys containing subqueries.
+    assert_eq!(
+        parse("SELECT DISTINCT ON ((a, EXISTS (SELECT 1))) a FROM t \
+               ORDER BY ROW(a, EXISTS (SELECT 1))"),
+        parse("SELECT DISTINCT ON (ROW(a, EXISTS (SELECT 1))) a FROM t \
+               ORDER BY (a, EXISTS (SELECT 1))"),
+    );
+    assert_eq!(
+        parse("SELECT (a, b) FROM t GROUP BY (a, b) = (1, 2)"),
+        parse("SELECT ROW(a, b) FROM t GROUP BY ROW(a, b) = ROW(1, 2)"),
+    );
+}
+
+#[test]
 fn parse_select_group_by_grouping_sets() {
     let sql = "SELECT brand, size, sum(sales) FROM items_sold GROUP BY size, GROUPING SETS ((brand), (size), ())";
     let select = verified_only_select(sql);
