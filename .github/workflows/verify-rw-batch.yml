@@ -95,6 +95,14 @@ jobs:
                   done+=1
               print('MATCHED',done,'SQL cases',name)
               assert done=={'grouping_sets.slt':9, 'mod.slt.part':10, 'stateless_two_phase_group_agg.slt':18}[pathlib.Path(name).name]
+          cur.execute('CREATE TABLE grouping_input(k int)')
+          cur.execute('INSERT INTO grouping_input VALUES (1), (1), (2)')
+          for expr in ["((k + 1))::bigint", "((k)) /* ) */ + 1"]:
+              cur.execute(f'SELECT {expr} AS n, count(*) FROM grouping_input GROUP BY {expr} ORDER BY n')
+              rows=cur.fetchall()
+              assert rows==[(2,2),(3,1)],rows
+              print('MATCHED expression suffix',expr)
+          cur.execute('DROP TABLE grouping_input')
           cur.execute('CREATE TABLE auction_bids (d int, price int) APPEND ONLY')
           cur.execute('SET RW_FORCE_TWO_PHASE_AGG TO true')
           query = 'SELECT d, count(*) AS total, count(*) FILTER (WHERE price < 10000) AS low, sum(price) AS s FROM auction_bids GROUP BY d'
