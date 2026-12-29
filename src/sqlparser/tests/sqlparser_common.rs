@@ -1141,6 +1141,18 @@ fn parse_select_group_by_parenthesized_list_and_row() {
 }
 
 #[test]
+fn parse_select_group_by_subquery_suffixes() {
+    for expr in ["((SELECT 1))::int", "((SELECT 2)) /* ) */ + 1", "((a, b), c)::my_type"] {
+        let sql = format!("SELECT 1 FROM t GROUP BY {expr}");
+        let SetExpr::Select(select) = query(&sql, "").body else {
+            panic!("expected SELECT");
+        };
+        let expected = run_parser_method(expr, |parser| parser.parse_expr().unwrap());
+        assert_eq!(select.group_by, vec![expected], "{expr}");
+    }
+}
+
+#[test]
 fn parse_select_group_by_row_equality_is_context_specific() {
     let parse = |sql: &str| parse_sql_statements(sql).unwrap();
     assert_ne!(
@@ -1149,10 +1161,14 @@ fn parse_select_group_by_row_equality_is_context_specific() {
     );
     // DISTINCT ON uses syntax to match ORDER BY keys containing subqueries.
     assert_eq!(
-        parse("SELECT DISTINCT ON ((a, EXISTS (SELECT 1))) a FROM t \
-               ORDER BY ROW(a, EXISTS (SELECT 1))"),
-        parse("SELECT DISTINCT ON (ROW(a, EXISTS (SELECT 1))) a FROM t \
-               ORDER BY (a, EXISTS (SELECT 1))"),
+        parse(
+            "SELECT DISTINCT ON ((a, EXISTS (SELECT 1))) a FROM t \
+               ORDER BY ROW(a, EXISTS (SELECT 1))"
+        ),
+        parse(
+            "SELECT DISTINCT ON (ROW(a, EXISTS (SELECT 1))) a FROM t \
+               ORDER BY (a, EXISTS (SELECT 1))"
+        ),
     );
     assert_eq!(
         parse("SELECT (a, b) FROM t GROUP BY (a, b) = (1, 2)"),

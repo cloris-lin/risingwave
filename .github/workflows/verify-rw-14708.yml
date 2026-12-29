@@ -45,7 +45,11 @@ jobs:
           key: rw-14708-v1-linux-amd64
       - name: Run SQL parser regression tests
         id: parser
-        run: cargo test --locked -p risingwave_sqlparser --test sqlparser_common parse_select_group_by
+        run: |
+          cargo test --locked -p risingwave_sqlparser --lib test_grouping_list_lookahead | tee "$RUNNER_TEMP/lookahead.log"
+          grep -F 'test_grouping_list_lookahead ... ok' "$RUNNER_TEMP/lookahead.log"
+          cargo test --locked -p risingwave_sqlparser --test sqlparser_common parse_select_group_by | tee "$RUNNER_TEMP/group.log"
+          grep -F 'parse_select_group_by_subquery_suffixes ... ok' "$RUNNER_TEMP/group.log"
       - name: Replay aggregate and DISTINCT ON snapshots separately
         if: success() || failure() && steps.parser.outcome == 'failure'
         run: |
@@ -74,6 +78,17 @@ jobs:
           PY
       - name: Full parser suite
         run: cargo test --locked -p risingwave_sqlparser
+      - name: Count subquery parses in the suffix cases on a temporary instrumented copy
+        run: |
+          file=src/sqlparser/src/parser.rs
+          cp "$file" "$RUNNER_TEMP/parsed.rs"
+          trap 'cp "$RUNNER_TEMP/parsed.rs" "$file"' EXIT
+          sed -i '/^[ ]*Expr::Subquery(Box::new(self.parse_query()?))$/i\                    eprintln!("RW_SCALAR_SUBQUERY");' "$file"
+          grep -F 'RW_SCALAR_SUBQUERY' "$file"
+          cargo test --locked -p risingwave_sqlparser --test sqlparser_common -- --exact parse_select_group_by_subquery_suffixes --nocapture 2>&1 | tee "$RUNNER_TEMP/calls.log"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/calls.log"
+          test "$(grep -c 'RW_SCALAR_SUBQUERY' "$RUNNER_TEMP/calls.log")" = 4
+          echo 'Two scalar subqueries in GROUP BY and two standalone references, one parse per occurrence.'
       - name: Preserve generated changes and show checked files
         if: always()
         run: |
