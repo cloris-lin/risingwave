@@ -69,6 +69,8 @@ jobs:
           PY
       - name: Verify full facade consumers
         run: cargo check --locked -p risingwave_frontend -p risingwave_stream
+      - name: Check expression bench targets with the shared protobuf crate
+        run: cargo check --locked -p risingwave_expr_impl --benches
       - name: Preserve generated changes and show checked files
         if: always()
         run: |
