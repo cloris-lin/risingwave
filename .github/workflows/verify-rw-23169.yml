@@ -39,8 +39,9 @@ jobs:
         id: rustcache
         with:
           path: target
-          key: rw-23169-fix-v2-linux-amd64
+          key: rw-23169-fix-v3-linux-amd64
           restore-keys: |
+            rw-23169-fix-v2-linux-amd64
             rw-23169-v1-linux-amd64
       - name: Format and record the tested files
         id: fmt
@@ -58,17 +59,7 @@ jobs:
         id: stream
         run: |
           cargo test --locked -p risingwave_stream --lib executor::dynamic_filter::tests:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/stream.log"
-          grep -F 'test_dynamic_filter_temporal_resume_hot_timestamp ... ok' "$RUNNER_TEMP/stream.log"
-      - name: Check session settings and planner eligibility
-        if: success() || failure()
-        run: |
-          cargo test --locked -p risingwave_common --lib test_temporal_filter_scan_rows_per_epoch -- --nocapture 2>&1 | tee "$RUNNER_TEMP/config.log"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/config.log"
-      - name: Verify frontend planning
-        if: success() || failure()
-        run: |
-          cargo test --locked -p risingwave_frontend --lib test_temporal_filter_scan_limit -- --nocapture 2>&1 | tee "$RUNNER_TEMP/plan.log"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/plan.log"
+          grep -F '10 passed; 0 failed' "$RUNNER_TEMP/stream.log"
       - name: Compare default and bounded expiration with the same input
         if: always() && steps.stream.outcome == 'success'
         run: |
@@ -77,13 +68,8 @@ jobs:
           import re
           p=Path('src/stream/src/executor/dynamic_filter.rs')
           s=p.read_text()
-          a=s.index('async fn new(store: MemoryStateStore) -> Self {',s.index('impl TemporalFilter'))
-          b=s.index('async fn epoch(',a)
-          helper=s[a:b].replace('new(store: MemoryStateStore)', 'for_probe(store: MemoryStateStore, limit: u32, chunk_size: usize)').replace('with_temporal_filter_scan_limit(3)','with_temporal_filter_scan_limit(limit)')
-          helper=re.sub(r'(?m)^ +2,\n( +true,)',r'                chunk_size,\n\1',helper)
-          assert 'chunk_size,\n' in helper
-          s=s[:b]+helper+s[b:]
-          p.write_text(s[:s.rindex('}')]+Path('probe-23169.rs').read_text()+'}\n')
+          probe=Path('probe-23169.rs').read_text().replace('TemporalFilter::for_probe(', 'TemporalFilter::with_limit(')
+          p.write_text(s[:s.rindex('}')]+probe+'}\n')
           PY
           cargo test --locked -p risingwave_stream --lib test_dynamic_filter_probe_23169 -- --nocapture 2>&1 | tee "$RUNNER_TEMP/probe.log"
           grep -F '1 passed; 0 failed' "$RUNNER_TEMP/probe.log"

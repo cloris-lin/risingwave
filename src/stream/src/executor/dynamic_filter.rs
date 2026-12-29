@@ -659,6 +659,10 @@ mod tests {
 
     impl TemporalFilter {
         async fn new(store: MemoryStateStore) -> Self {
+            Self::with_limit(store, 3, 2).await
+        }
+
+        async fn with_limit(store: MemoryStateStore, limit: u32, chunk_size: usize) -> Self {
             use crate::common::table::test_utils::gen_pbtable_with_dist_key;
 
             // Storage is ordered by (created_at, id), but only id identifies a stream row.
@@ -726,10 +730,10 @@ mod tests {
                 left_table,
                 right_table,
                 Arc::new(StreamingMetrics::unused()),
-                2,
+                chunk_size,
                 true,
             )
-            .with_temporal_filter_scan_limit(3)
+            .with_temporal_filter_scan_limit(limit)
             .boxed()
             .execute();
             Self {
@@ -855,6 +859,70 @@ mod tests {
         assert_eq!(deleted, (1..=8).collect::<Vec<_>>());
         assert_eq!(filter.watermark, Some(20));
         assert!(filter.epoch(6).await?.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_temporal_exact_retractions() -> StreamExecutorResult<()> {
+        use std::collections::BTreeSet;
+        use std::fmt::Write;
+
+        let mut filter = TemporalFilter::with_limit(MemoryStateStore::new(), 1024, 1024).await;
+        assert!(filter.epoch(1).await?.is_empty());
+        filter.right.push_chunk(StreamChunk::from_pretty("I\n+ 0"));
+        filter.right.push_int64_watermark(0, 0);
+        assert!(filter.epoch(2).await?.is_empty());
+        let mut data = String::from("I I\n");
+        for id in 1..=5000 {
+            writeln!(&mut data, "+ {id} {id}").unwrap();
+        }
+        filter.left.push_chunk(StreamChunk::from_pretty(&data));
+        let mut visible = BTreeSet::new();
+        for (op, ts, id) in filter.epoch(3).await? {
+            assert_eq!((op, ts), (Op::Insert, id));
+            assert!(visible.insert(id));
+        }
+        assert_eq!(visible, (1..=5000).collect());
+        filter.right.push_chunk(StreamChunk::from_pretty("I\n- 0\n+ 5001"));
+        filter.right.push_int64_watermark(0, 5001);
+        let mut deletes = vec![0_u8; 5000];
+        for n in 4..=10 {
+            if n == 5 {
+                // A change of stream key is a delete followed by an insert.
+                filter.left.push_chunk(StreamChunk::from_pretty(
+                    "I I\n- 5000 5000\n- 4999 4999\n+ 9999 9999",
+                ));
+            }
+            let changes = filter.epoch(n).await?;
+            if n == 4 {
+                assert_eq!(changes.len(), 1024);
+            }
+            if n == 10 {
+                assert!(changes.is_empty());
+            }
+            for (op, ts, id) in changes {
+                assert_eq!(ts, id);
+                match op {
+                    Op::Delete => {
+                        assert!((1..=5000).contains(&id));
+                        let count = &mut deletes[id as usize - 1];
+                        *count += 1;
+                        assert_eq!(*count, 1, "duplicate retraction for {id}");
+                        assert!(visible.remove(&id));
+                    }
+                    Op::Insert => {
+                        assert_eq!(id, 9999);
+                        assert!(visible.insert(id));
+                    }
+                    _ => panic!("unexpected change {op:?}"),
+                }
+            }
+        }
+        for (index, count) in deletes.into_iter().enumerate() {
+            assert_eq!(count, 1, "missing retraction for {}", index + 1);
+        }
+        assert_eq!(visible, BTreeSet::from([9999]));
+        assert_eq!(filter.watermark, Some(5001));
         Ok(())
     }
 
