@@ -1120,6 +1120,27 @@ fn parse_select_group_by() {
 }
 
 #[test]
+fn parse_select_group_by_parenthesized_list_and_row() {
+    one_statement_parses_to(
+        "SELECT id, cat FROM t GROUP BY 3 + 2, (id, cat)",
+        "SELECT id, cat FROM t GROUP BY 3 + 2, id, cat",
+    );
+    one_statement_parses_to(
+        "SELECT a AS x, b, c FROM t GROUP BY (((x), (b, c)))",
+        "SELECT a AS x, b, c FROM t GROUP BY x, b, c",
+    );
+    verified_stmt("SELECT id, cat FROM t GROUP BY ROW(id, cat)");
+    verified_stmt("SELECT a FROM t GROUP BY ROLLUP (a, (b, c))");
+    verified_stmt("SELECT a FROM t GROUP BY CUBE (a, (b, c))");
+    verified_stmt("SELECT a FROM t GROUP BY GROUPING SETS ((a, b), ())");
+    verified_stmt("SELECT a FROM t GROUP BY (a + b) * c");
+    one_statement_parses_to(
+        "SELECT (a, b) FROM t GROUP BY (a, b)::foo",
+        "SELECT ROW(a, b) FROM t GROUP BY CAST(ROW(a, b) AS foo)",
+    );
+}
+
+#[test]
 fn parse_select_group_by_grouping_sets() {
     let sql = "SELECT brand, size, sum(sales) FROM items_sold GROUP BY size, GROUPING SETS ((brand), (size), ())";
     let select = verified_only_select(sql);
