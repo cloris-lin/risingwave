@@ -476,17 +476,21 @@ mod tests {
     #[test]
     fn test_session_cached_output_counted_in_heap_size() {
         let mut cached = typed_session(PbAggKind::Min, FrameExclusion::NoOthers, DataType::Varchar);
-        let mut uncached = typed_session(PbAggKind::Min, FrameExclusion::CurrentRow, DataType::Varchar);
+        let mut uncached = typed_session(
+            PbAggKind::Min,
+            FrameExclusion::CurrentRow,
+            DataType::Varchar,
+        );
         let value = ScalarImpl::from("cached text");
         for state in [&mut cached, &mut uncached] {
             for order in [1_i64, 2, 10] {
                 let key = StateKey {
                     order_key: memcmp_encoding::encode_value(
-                        Some(order.into()),
+                        Some(ScalarImpl::from(order)),
                         OrderType::ascending(),
                     )
                     .unwrap(),
-                    pk: OwnedRow::new(vec![Some(order.into())]).into(),
+                    pk: OwnedRow::new(vec![Some(ScalarImpl::from(order))]).into(),
                 };
                 state.append(key, smallvec![Some(value.clone())]);
             }
