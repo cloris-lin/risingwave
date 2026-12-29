@@ -1,0 +1,121 @@
+name: Verify RisingWave batch
+on:
+  push:
+    branches: ['verify/rw-batch-20261229']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'cloris-lin/risingwave'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '5'
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '4'
+      BASE: 81299456436e724a444ebf20a5b65b64817360ec
+      TESTDIR: src/frontend/planner_test/tests/testdata
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 24
+          persist-credentials: false
+      - name: Prepare the pinned toolchain and native dependencies
+        run: |
+          set -euo pipefail
+          df -h .
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends protobuf-compiler libprotobuf-dev lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
+          protoc --version
+          rustup toolchain install nightly-2026-11-23 --profile minimal --component rustfmt
+          rustc --version
+          git diff --check "$BASE" HEAD -- src proto e2e_test Cargo.toml Cargo.lock
+          git diff --name-only -z "$BASE" HEAD -- '*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true
+          git diff --name-only -z "$BASE" HEAD -- '*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true --check
+      - uses: actions/cache/restore@v4
+        id: rustcache
+        with:
+          path: target
+          key: rw-batch-v1-linux-amd64
+      - name: Build the in-memory SQL engine from this branch
+        run: |
+          sudo apt-get install -y --no-install-recommends python3-psycopg2
+          cargo build --locked -p risingwave_cmd_all --no-default-features --features rw-static-link --bin risingwave
+      - name: Check SQL outputs against the new engine
+        run: |
+          set -euo pipefail
+          export RUST_LOG=warn
+          target/debug/risingwave playground > "$RUNNER_TEMP/rw.log" 2>&1 &
+          pid=$!
+          trap 'tail -80 "$RUNNER_TEMP/rw.log"; kill "$pid" || true' EXIT
+          timeout 240 /usr/bin/python3 -u - <<'PY'
+          import pathlib,psycopg2,time,re
+          for i in range(90):
+              try:
+                  db=psycopg2.connect(host='127.0.0.1',port=4566,user='root',dbname='dev',connect_timeout=3)
+                  break
+              except psycopg2.OperationalError:
+                  time.sleep(1)
+          else: raise RuntimeError('service not ready')
+          db.autocommit=True
+          cur=db.cursor()
+          cur.execute('SET RW_IMPLICIT_FLUSH TO true')
+          for name in ["e2e_test/batch/grouping_sets/grouping_sets.slt","e2e_test/batch/over_window/session/mod.slt.part"]:
+              done=0
+              print(name)
+              for case in pathlib.Path(name).read_text().strip().split('\n\n'):
+                  lines=case.splitlines()
+                  if not lines or lines[0].startswith('#'): continue
+                  tag,*lines=lines
+                  sql,sep,out='\n'.join(lines).partition('\n----\n')
+                  print(tag,sql[:100])
+                  if tag.startswith('statement error '):
+                      try: cur.execute(sql)
+                      except psycopg2.Error as e:
+                          assert tag[len('statement error '):] in str(e),e
+                      else: raise AssertionError('expected SQL error')
+                  elif tag=='statement ok':
+                      cur.execute(sql)
+                  elif tag.startswith('query '):
+                      assert sep
+                      cur.execute(sql)
+                      rows=[' '.join('NULL' if v is None else str(v) for v in tup) for tup in cur.fetchall()]
+                      expected=[' '.join(line.split()) for line in out.splitlines()]
+                      if 'rowsort' in tag:
+                          rows.sort()
+                          expected.sort()
+                      assert rows==expected,(rows,expected)
+                  else: raise AssertionError(tag)
+                  done+=1
+              print('MATCHED',done,'SQL cases',name)
+              assert done>=8
+          PY
+      - name: Preserve generated changes and show checked files
+        if: always()
+        run: |
+          git diff --stat HEAD -- src proto e2e_test Cargo.toml Cargo.lock
+          git diff --binary HEAD -- src proto e2e_test Cargo.toml Cargo.lock > "$RUNNER_TEMP/verified-batch.patch"
+          echo BEGIN-PATCH
+          gzip -n -c "$RUNNER_TEMP/verified-batch.patch" | base64 -w 3300 | sed 's/^/RW-PATCH /'
+          echo END-PATCH
+          git diff --check "$BASE" -- src proto e2e_test Cargo.toml Cargo.lock
+          git diff --name-only "$BASE" -- src proto e2e_test Cargo.toml Cargo.lock | while read -r f; do echo "FILE $(git hash-object "$f") $f"; done
+          df -h .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corrected-batch
+          path: ${{ runner.temp }}/verified-batch.patch
+          if-no-files-found: error
+      - uses: actions/cache/save@v4
+        if: always() && steps.rustcache.outcome == 'success' && steps.rustcache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: target
+          key: ${{ steps.rustcache.outputs.cache-primary-key }}
