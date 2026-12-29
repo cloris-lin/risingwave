@@ -1,0 +1,93 @@
+name: Verify RisingWave 22013
+on:
+  push:
+    branches: ['verify/rw-22013-20261229']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'cloris-lin/risingwave'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '5'
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '4'
+      BASE: 81299456436e724a444ebf20a5b65b64817360ec
+      TESTDIR: src/frontend/planner_test/tests/testdata
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 24
+          persist-credentials: false
+      - name: Prepare the pinned toolchain and native dependencies
+        run: |
+          set -euo pipefail
+          df -h .
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends protobuf-compiler libprotobuf-dev lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
+          protoc --version
+          rustup toolchain install nightly-2026-11-23 --profile minimal --component rustfmt
+          rustc --version
+          git diff --check "$BASE" HEAD -- src proto e2e_test Cargo.toml Cargo.lock
+          git diff --name-only -z "$BASE" HEAD -- '*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true
+          git diff --name-only -z "$BASE" HEAD -- '*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true --check
+      - uses: actions/cache/restore@v4
+        id: rustcache
+        with:
+          path: target
+          key: rw-22013-v1-linux-amd64
+      - name: Run window function correctness tests
+        run: |
+          cargo test --locked -p risingwave_expr_impl --lib window_function | tee "$RUNNER_TEMP/tests.log"
+          grep -Eq '[1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/tests.log"
+          grep -F 'test_session_equal_lengths_and_skipped_outputs ... ok' "$RUNNER_TEMP/tests.log"
+      - name: Benchmark identical MIN frames on the parent and the change
+        run: |
+          path=src/expr/impl/src/window_function/aggregate.rs
+          buffer=src/expr/impl/src/window_function/buffer.rs
+          cp "$path" "$RUNNER_TEMP/after.rs"
+          cp "$buffer" "$RUNNER_TEMP/buffer.rs"
+          restore() { cp "$RUNNER_TEMP/after.rs" "$path"; cp "$RUNNER_TEMP/buffer.rs" "$buffer"; }
+          trap restore EXIT
+          git show "$BASE:$path" | sed '/^#\[cfg(test)\]/,$d' > "$path"
+          sed -n '/^#\[cfg(test)\]/,$p' "$RUNNER_TEMP/after.rs" >> "$path"
+          git show "$BASE:$buffer" > "$buffer"
+          echo "Baseline"
+          cargo test --locked -p risingwave_expr_impl --lib bench_session_min -- --bench | tee "$RUNNER_TEMP/base.log"
+          grep 'ns/iter' "$RUNNER_TEMP/base.log"
+          restore
+          echo "Candidate"
+          cargo test --locked -p risingwave_expr_impl --lib bench_session_min -- --bench | tee "$RUNNER_TEMP/candidate.log"
+          grep 'ns/iter' "$RUNNER_TEMP/candidate.log"
+      - name: Run the expression library tests
+        run: cargo test --locked -p risingwave_expr_impl --lib
+      - name: Preserve generated changes and show checked files
+        if: always()
+        run: |
+          git diff --stat HEAD -- src proto e2e_test Cargo.toml Cargo.lock
+          git diff --binary HEAD -- src proto e2e_test Cargo.toml Cargo.lock > "$RUNNER_TEMP/verified-22013.patch"
+          echo BEGIN-PATCH
+          gzip -n -c "$RUNNER_TEMP/verified-22013.patch" | base64 -w 3300 | sed 's/^/RW-PATCH /'
+          echo END-PATCH
+          git diff --check "$BASE" -- src proto e2e_test Cargo.toml Cargo.lock
+          git diff --name-only "$BASE" -- src proto e2e_test Cargo.toml Cargo.lock | while read -r f; do echo "FILE $(git hash-object "$f") $f"; done
+          df -h .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corrected-22013
+          path: ${{ runner.temp }}/verified-22013.patch
+          if-no-files-found: error
+      - uses: actions/cache/save@v4
+        if: always() && steps.rustcache.outcome == 'success' && steps.rustcache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: target
+          key: ${{ steps.rustcache.outputs.cache-primary-key }}
