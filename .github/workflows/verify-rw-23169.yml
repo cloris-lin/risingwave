@@ -1,4 +1,4 @@
-name: Verify temporal filter fix 23169
+name: Verify temporal filter seek 23169
 on:
   push:
     branches: ['verify/rw-23169-20261230']
@@ -55,22 +55,23 @@ jobs:
           gzip -cn "$RUNNER_TEMP/format.patch" | base64 -w 2800 | sed 's/^/RW-FMT /'
           git diff --name-only "$BASE" -- src proto e2e_test | while read -r f; do echo "RW-BLOB $(git hash-object "$f") $f"; done
           git diff --name-only -z "$BASE" HEAD -- 'src/*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true --check
-      - name: Run the executor tests including recovery and moving thresholds
-        id: stream
-        run: |
-          cargo test --locked -p risingwave_stream --lib executor::dynamic_filter::tests:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/stream.log"
-          grep -F '10 passed; 0 failed' "$RUNNER_TEMP/stream.log"
-      - name: Compare default and bounded expiration with the same input
-        if: always() && steps.stream.outcome == 'success'
+      - name: Include the fork-only probe before compiling the test binary
         run: |
           python3 - <<'PY'
           from pathlib import Path
-          import re
           p=Path('src/stream/src/executor/dynamic_filter.rs')
           s=p.read_text()
           probe=Path('probe-23169.rs').read_text().replace('TemporalFilter::for_probe(', 'TemporalFilter::with_limit(')
           p.write_text(s[:s.rindex('}')]+probe+'}\n')
           PY
+      - name: Run the executor tests including recovery and moving thresholds
+        id: stream
+        run: |
+          cargo test --locked -p risingwave_stream --lib executor::dynamic_filter::tests:: -- --nocapture --test-threads=1 --skip test_dynamic_filter_probe_23169 2>&1 | tee "$RUNNER_TEMP/stream.log"
+          grep -F '11 passed; 0 failed' "$RUNNER_TEMP/stream.log"
+      - name: Compare default and bounded expiration with the same input
+        if: always() && steps.stream.outcome == 'success'
+        run: |
           cargo test --locked -p risingwave_stream --lib test_dynamic_filter_probe_23169 -- --nocapture 2>&1 | tee "$RUNNER_TEMP/probe.log"
           grep -F '1 passed; 0 failed' "$RUNNER_TEMP/probe.log"
       - name: Require successful formatting
