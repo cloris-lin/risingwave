@@ -264,3 +264,95 @@ mod tests {
         assert_matches!(exec.next().await.unwrap().unwrap(), Message::Barrier(_));
     }
 }
+
+#[cfg(test)]
+mod nexmark_work {
+    use std::collections::BTreeMap;
+
+    use risingwave_common::catalog::Field;
+    use risingwave_common::util::epoch::test_epoch;
+    use risingwave_expr::expr::build_from_pretty;
+
+    use super::*;
+    use crate::executor::test_utils::MockSource;
+    use crate::executor::test_utils::agg_executor::generate_agg_schema;
+
+    // Q15's daily total and rank-1 bid counts, with the day and price predicate
+    // precomputed. Measure rows entering the shuffle, not bytes or wall time.
+    #[tokio::test]
+    async fn nexmark_q15_skewed_shuffle_work() {
+        const WORKERS: usize = 4;
+        const BIDS: usize = 8192;
+        const BATCH: usize = 256;
+        const DAYS: usize = 32;
+        let mut baseline = BTreeMap::<i64, (i64, i64)>::new();
+        let mut combined = BTreeMap::<i64, (i64, i64)>::new();
+        let mut partial_rows = 0;
+        let mut hot_partials = 0;
+
+        for worker in 0..WORKERS {
+            let (mut tx, source) = MockSource::channel();
+            let types = [DataType::Int64, DataType::Boolean];
+            let schema = Schema::new(types.iter().cloned().map(Field::unnamed).collect());
+            let source = source.into_executor(schema, vec![]);
+            let calls = vec![
+                AggCall::from_pretty("(count:int8)"),
+                AggCall::from_pretty("(count:int8)").with_filter(build_from_pretty("$1:boolean")),
+            ];
+            let output = generate_agg_schema(&source, &calls, Some(&[0]));
+            let mut exec = StatelessHashAggExecutor::new(source, output, calls, vec![0], BATCH)
+                .unwrap()
+                .boxed()
+                .execute();
+            tx.push_barrier(test_epoch(1), false);
+            for start in (0..BIDS).step_by(BATCH) {
+                let mut rows = Vec::with_capacity(BATCH);
+                for local_id in start..start + BATCH {
+                    let id = local_id * WORKERS + worker;
+                    let day = if local_id % 10 == 0 {
+                        (1 + (local_id / 10) % (DAYS - 1)) as i64
+                    } else {
+                        0
+                    };
+                    let price = (id * 7919) % 100_000;
+                    let rank1 = price < 10_000;
+                    let counts = baseline.entry(day).or_default();
+                    counts.0 += 1;
+                    counts.1 += i64::from(rank1);
+                    rows.push((
+                        Op::Insert,
+                        OwnedRow::new(vec![Some(day.into()), Some(rank1.into())]),
+                    ));
+                }
+                tx.push_chunk(StreamChunk::from_rows(&rows, &types));
+            }
+            tx.push_barrier(test_epoch(2), false);
+            assert!(matches!(exec.next().await.unwrap().unwrap(), Message::Barrier(_)));
+            loop {
+                match exec.next().await.unwrap().unwrap() {
+                    Message::Chunk(chunk) => {
+                        for (op, row) in chunk.rows() {
+                            assert_eq!(op, Op::Insert);
+                            let day = row.datum_at(0).unwrap().into_int64();
+                            let counts = combined.entry(day).or_default();
+                            counts.0 += row.datum_at(1).unwrap().into_int64();
+                            counts.1 += row.datum_at(2).unwrap().into_int64();
+                            partial_rows += 1;
+                            hot_partials += usize::from(day == 0);
+                        }
+                    }
+                    Message::Barrier(_) => break,
+                    Message::Watermark(_) => panic!("unexpected watermark"),
+                }
+            }
+        }
+        assert_eq!(combined, baseline);
+        assert_eq!(partial_rows, WORKERS * DAYS);
+        assert_eq!(hot_partials, WORKERS);
+        println!(
+            "Nexmark Q15-style work: workers={WORKERS} days={DAYS} direct_rows={} partial_rows={partial_rows} hot_direct={} hot_partial={hot_partials}",
+            WORKERS * BIDS,
+            baseline[&0].0
+        );
+    }
+}
