@@ -46,19 +46,20 @@ jobs:
       - name: Run SQL parser regression tests
         id: parser
         run: cargo test --locked -p risingwave_sqlparser --test sqlparser_common parse_select_group_by
-      - name: Regenerate the aggregate snapshot and independently replay the plans
+      - name: Replay aggregate and DISTINCT ON snapshots separately
         if: success() || failure() && steps.parser.outcome == 'failure'
         run: |
           set -euo pipefail
           cmd=(cargo test --locked -p risingwave_planner_test --test planner_test_runner)
-          UPDATE_EXPECT=1 "${cmd[@]}" -- --exact agg
-          env -u UPDATE_EXPECT "${cmd[@]}" -- --exact agg distinct_on | tee "$RUNNER_TEMP/replay.log"
-          grep -F '2 passed; 0 failed' "$RUNNER_TEMP/replay.log"
+          for suite in agg distinct_on; do
+            env -u UPDATE_EXPECT "${cmd[@]}" -- --exact "$suite" | tee "$RUNNER_TEMP/replay.log"
+            grep -F '1 passed; 0 failed' "$RUNNER_TEMP/replay.log"
+          done
           /usr/bin/python3 - <<'PY'
           import os, subprocess, yaml, pathlib
           d=pathlib.Path(os.environ['TESTDIR'])
           out=d/'output/agg.yaml'
-          old=yaml.safe_load(subprocess.check_output(['git','show','HEAD:'+str(out)]))
+          old=yaml.safe_load(subprocess.check_output(['git','show',os.environ['BASE']+':'+str(out)]))
           got=yaml.safe_load(out.read_text())
           data=yaml.safe_load((d/'input/agg.yaml').read_text())
           pos=next(i for i,v in enumerate(data) if v.get('name')=='group by parenthesized list')
