@@ -1,0 +1,562 @@
+diff --git a/src/stream/src/executor/dynamic_filter.rs b/src/stream/src/executor/dynamic_filter.rs
+index eb4c8ac..ea21581 100644
+--- a/src/stream/src/executor/dynamic_filter.rs
++++ b/src/stream/src/executor/dynamic_filter.rs
+@@ -1282,4 +1282,557 @@ mod tests {
+ 
+         Ok(())
+     }
++
++
++    const EPOCH_ROW_BUDGET: usize = 1024;
++
++    fn chunk_i64(op: char, values: impl IntoIterator<Item = i64>) -> StreamChunk {
++        let mut pretty = String::from(" I\n");
++        for value in values {
++            pretty.push_str(&format!("{op} {value}\n"));
++        }
++        StreamChunk::from_pretty(&pretty)
++    }
++
++    async fn collect_until_barrier(
++        stream: &mut BoxedMessageStream,
++    ) -> StreamExecutorResult<Vec<(Op, i64)>> {
++        let mut rows = Vec::new();
++        loop {
++            let message = tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
++                .await
++                .expect("dynamic filter output timed out")
++                .expect("dynamic filter stream terminated")?;
++            match message {
++                Message::Chunk(chunk) => {
++                    for (op, row) in chunk.compact_vis().rows() {
++                        let Some(ScalarRefImpl::Int64(value)) = row.datum_at(0) else {
++                            panic!("expected non-null Int64 row, got {row:?}");
++                        };
++                        rows.push((op, value));
++                    }
++                }
++                Message::Barrier(_) => return Ok(rows),
++                Message::Watermark(_) => {}
++            }
++        }
++    }
++
++    async fn drive_until_complete(
++        tx_l: &mut MessageSender,
++        tx_r: &mut MessageSender,
++        stream: &mut BoxedMessageStream,
++        first_epoch: u64,
++        expected_rows: usize,
++    ) -> StreamExecutorResult<Vec<Vec<(Op, i64)>>> {
++        let mut epochs = Vec::new();
++        let mut total = 0;
++        for offset in 0..200_u64 {
++            let epoch = first_epoch + offset;
++            tx_l.push_barrier(test_epoch(epoch), false);
++            tx_r.push_barrier(test_epoch(epoch), false);
++            let rows = collect_until_barrier(stream).await?;
++            total += rows.len();
++            epochs.push(rows);
++            if total >= expected_rows {
++                return Ok(epochs);
++            }
++        }
++        panic!("scan did not complete after 200 epochs: {total}/{expected_rows} rows");
++    }
++
++    fn assert_complete_without_duplicates(
++        epochs: &[Vec<(Op, i64)>],
++        expected_op: Op,
++        expected: impl IntoIterator<Item = i64>,
++    ) {
++        let mut actual: Vec<i64> = epochs
++            .iter()
++            .flatten()
++            .map(|(op, value)| {
++                assert_eq!(*op, expected_op);
++                *value
++            })
++            .collect();
++        actual.sort_unstable();
++        let mut expected: Vec<i64> = expected.into_iter().collect();
++        expected.sort_unstable();
++        assert_eq!(actual, expected);
++    }
++
++    async fn setup_visible_rows(
++        row_count: i64,
++    ) -> StreamExecutorResult<(
++        MemoryStateStore,
++        MessageSender,
++        MessageSender,
++        BoxedMessageStream,
++    )> {
++        let mem_store = MemoryStateStore::new();
++        let (mut tx_l, mut tx_r, mut dynamic_filter) =
++            create_executor(PbExprNodeType::GreaterThan, mem_store.clone(), false).await;
++        tx_l.push_barrier(test_epoch(1), false);
++        tx_r.push_barrier(test_epoch(1), false);
++        dynamic_filter.next_unwrap_ready_barrier()?;
++        tx_r.push_chunk(chunk_i64('+', [0]));
++        tx_l.push_chunk(chunk_i64('+', 1..=row_count));
++        tx_l.push_barrier(test_epoch(2), false);
++        tx_r.push_barrier(test_epoch(2), false);
++        let inserted = collect_until_barrier(&mut dynamic_filter).await?;
++        assert_eq!(inserted.len(), row_count as usize);
++        Ok((mem_store, tx_l, tx_r, dynamic_filter))
++    }
++
++    #[tokio::test]
++    async fn test_dynamic_filter_large_delete_scan_is_barrier_interruptible()
++    -> StreamExecutorResult<()> {
++        let row_count = 5000;
++        let (_store, mut tx_l, mut tx_r, mut dynamic_filter) =
++            setup_visible_rows(row_count).await?;
++        tx_r.push_chunk(chunk_i64('-', [0]));
++        tx_r.push_chunk(chunk_i64('+', [row_count + 1]));
++        tx_l.push_barrier(test_epoch(3), false);
++        tx_r.push_barrier(test_epoch(3), false);
++        let first = collect_first_chunk(&mut dynamic_filter).await?;
++        assert!(!first.is_empty() && first.len() <= EPOCH_ROW_BUDGET);
++        tx_l.push_barrier(test_epoch(4), false);
++        tx_r.push_barrier(test_epoch(4), false);
++        let second_epoch = collect_until_barrier(&mut dynamic_filter).await?;
++        assert!(second_epoch.len() <= EPOCH_ROW_BUDGET);
++        let mut epochs = vec![first, second_epoch];
++        let seen: usize = epochs.iter().map(Vec::len).sum();
++        if seen < row_count as usize {
++            epochs.extend(
++                drive_until_complete(&mut tx_l, &mut tx_r, &mut dynamic_filter, 5, row_count as usize - seen).await?,
++            );
++        }
++        assert!(
++            epochs.len() > 1,
++            "large scan completed in one epoch: {:?}",
++            epochs.iter().map(Vec::len).collect::<Vec<_>>()
++        );
++        assert!(epochs.iter().all(|rows| rows.len() <= EPOCH_ROW_BUDGET));
++        assert_complete_without_duplicates(&epochs, Op::Delete, 1..=row_count);
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn test_dynamic_filter_pk_resume_has_no_duplicates_or_gaps() -> StreamExecutorResult<()> {
++        let row_count = 5000;
++        let (_store, mut tx_l, mut tx_r, mut dynamic_filter) =
++            setup_visible_rows(row_count).await?;
++        tx_r.push_chunk(chunk_i64('-', [0]));
++        tx_r.push_chunk(chunk_i64('+', [row_count + 1]));
++        let epochs = drive_until_complete(
++            &mut tx_l,
++            &mut tx_r,
++            &mut dynamic_filter,
++            3,
++            row_count as usize,
++        )
++        .await?;
++        assert!(epochs.len() > 1);
++        assert_complete_without_duplicates(&epochs, Op::Delete, 1..=row_count);
++        let boundary_count = epochs
++            .iter()
++            .flatten()
++            .filter(|(_, value)| *value == 1 || *value == row_count)
++            .count();
++        assert_eq!(boundary_count, 2);
++        Ok(())
++    }
++
++
++    #[tokio::test]
++    async fn test_dynamic_filter_lagging_now_jump_is_bounded_per_epoch() -> StreamExecutorResult<()>
++    {
++        let row_count = 5000;
++        let (_store, mut tx_l, mut tx_r, mut dynamic_filter) =
++            setup_visible_rows(row_count).await?;
++        tx_r.push_chunk(chunk_i64('-', [0]));
++        tx_r.push_chunk(chunk_i64('+', [1_000_000]));
++        let epochs = drive_until_complete(
++            &mut tx_l,
++            &mut tx_r,
++            &mut dynamic_filter,
++            3,
++            row_count as usize,
++        )
++        .await?;
++        assert!(epochs.len() > 1);
++        assert!(epochs.iter().all(|rows| rows.len() <= EPOCH_ROW_BUDGET));
++        assert_complete_without_duplicates(&epochs, Op::Delete, 1..=row_count);
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn test_dynamic_filter_large_insert_compatibility_unchanged()
++    -> StreamExecutorResult<()> {
++        let row_count = 5000;
++        let mem_store = MemoryStateStore::new();
++        let (mut tx_l, mut tx_r, mut dynamic_filter) =
++            create_executor(PbExprNodeType::GreaterThan, mem_store, false).await;
++        tx_l.push_barrier(test_epoch(1), false);
++        tx_r.push_barrier(test_epoch(1), false);
++        dynamic_filter.next_unwrap_ready_barrier()?;
++        tx_r.push_chunk(chunk_i64('+', [row_count + 1]));
++        tx_l.push_chunk(chunk_i64('+', 1..=row_count));
++        tx_l.push_barrier(test_epoch(2), false);
++        tx_r.push_barrier(test_epoch(2), false);
++        assert!(collect_until_barrier(&mut dynamic_filter).await?.is_empty());
++        tx_r.push_chunk(chunk_i64('-', [row_count + 1]));
++        tx_r.push_chunk(chunk_i64('+', [0]));
++        let epochs = drive_until_complete(
++            &mut tx_l,
++            &mut tx_r,
++            &mut dynamic_filter,
++            3,
++            row_count as usize,
++        )
++        .await?;
++        assert_complete_without_duplicates(&epochs, Op::Insert, 1..=row_count);
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn test_dynamic_filter_small_scan_still_completes_in_one_epoch()
++    -> StreamExecutorResult<()> {
++        let (_store, mut tx_l, mut tx_r, mut dynamic_filter) = setup_visible_rows(3).await?;
++        tx_r.push_chunk(chunk_i64('-', [0]));
++        tx_r.push_chunk(chunk_i64('+', [4]));
++        tx_l.push_barrier(test_epoch(3), false);
++        tx_r.push_barrier(test_epoch(3), false);
++        let rows = collect_until_barrier(&mut dynamic_filter).await?;
++        assert_complete_without_duplicates(&[rows], Op::Delete, 1..=3);
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn test_dynamic_filter_recovery_resumes_interrupted_scan() -> StreamExecutorResult<()> {
++        let row_count = 5000;
++        let (mem_store, mut tx_l, mut tx_r, mut dynamic_filter) =
++            setup_visible_rows(row_count).await?;
++        tx_r.push_chunk(chunk_i64('-', [0]));
++        tx_r.push_chunk(chunk_i64('+', [row_count + 1]));
++        tx_l.push_barrier(test_epoch(3), false);
++        tx_r.push_barrier(test_epoch(3), false);
++        let first_epoch = collect_until_barrier(&mut dynamic_filter).await?;
++        assert!(!first_epoch.is_empty());
++        assert!(first_epoch.len() <= EPOCH_ROW_BUDGET);
++        drop(tx_l);
++        drop(tx_r);
++        drop(dynamic_filter);
++
++        let (mut tx_l, mut tx_r, mut dynamic_filter) =
++            create_executor(PbExprNodeType::GreaterThan, mem_store, false).await;
++        tx_l.push_barrier(test_epoch(3), false);
++        tx_r.push_barrier(test_epoch(3), false);
++        dynamic_filter.next_unwrap_ready_barrier()?;
++        let remaining = drive_until_complete(
++            &mut tx_l,
++            &mut tx_r,
++            &mut dynamic_filter,
++            4,
++            row_count as usize - first_epoch.len(),
++        )
++        .await?;
++        let mut epochs = vec![first_epoch];
++        epochs.extend(remaining);
++        assert_complete_without_duplicates(&epochs, Op::Delete, 1..=row_count);
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn test_dynamic_filter_rhs_advance_during_pending_scan() -> StreamExecutorResult<()> {
++        let row_count = 5000;
++        let (_store, mut tx_l, mut tx_r, mut dynamic_filter) =
++            setup_visible_rows(row_count).await?;
++        tx_r.push_chunk(chunk_i64('-', [0]));
++        tx_r.push_chunk(chunk_i64('+', [2501]));
++        tx_l.push_barrier(test_epoch(3), false);
++        tx_r.push_barrier(test_epoch(3), false);
++        let first_epoch = collect_until_barrier(&mut dynamic_filter).await?;
++        assert!(!first_epoch.is_empty());
++        assert!(first_epoch.len() < 2501);
++        assert!(first_epoch.len() <= EPOCH_ROW_BUDGET);
++        tx_r.push_chunk(chunk_i64('-', [2501]));
++        tx_r.push_chunk(chunk_i64('+', [row_count + 1]));
++        let remaining = drive_until_complete(
++            &mut tx_l,
++            &mut tx_r,
++            &mut dynamic_filter,
++            4,
++            row_count as usize - first_epoch.len(),
++        )
++        .await?;
++        let mut epochs = vec![first_epoch];
++        epochs.extend(remaining);
++        assert_complete_without_duplicates(&epochs, Op::Delete, 1..=row_count);
++        Ok(())
++    }
++
++    async fn collect_first_chunk(
++        stream: &mut BoxedMessageStream,
++    ) -> StreamExecutorResult<Vec<(Op, i64)>> {
++        loop {
++            let message = tokio::time::timeout(std::time::Duration::from_secs(30), stream.next())
++                .await
++                .expect("dynamic filter output timed out")
++                .expect("dynamic filter stream terminated")?;
++            match message {
++                Message::Chunk(chunk) => {
++                    return Ok(chunk
++                        .compact_vis()
++                        .rows()
++                        .map(|(op, row)| {
++                            let Some(ScalarRefImpl::Int64(value)) = row.datum_at(0) else {
++                                panic!("expected non-null Int64 row, got {row:?}");
++                            };
++                            (op, value)
++                        })
++                        .collect());
++                }
++                Message::Barrier(_) => panic!("barrier arrived before first delete chunk"),
++                Message::Watermark(_) => {}
++            }
++        }
++    }
++
++    fn chunk_pair(op: char, created_at: i64, ids: impl IntoIterator<Item = i64>) -> StreamChunk {
++        let mut pretty = String::from(" I I\n");
++        for id in ids {
++            pretty.push_str(&format!("{op} {created_at} {id}\n"));
++        }
++        StreamChunk::from_pretty(&pretty)
++    }
++
++    async fn create_composite_executor(
++        store: MemoryStateStore,
++    ) -> (MessageSender, MessageSender, BoxedMessageStream) {
++        let column_descs = vec![
++            ColumnDesc::unnamed(ColumnId::new(0), DataType::Int64),
++            ColumnDesc::unnamed(ColumnId::new(1), DataType::Int64),
++        ];
++        let state_table_l = StateTable::from_table_catalog(
++            &gen_pbtable(
++                TableId::new(10),
++                column_descs,
++                vec![OrderType::ascending(), OrderType::ascending()],
++                vec![0, 1],
++                0,
++            ),
++            store.clone(),
++            None,
++        )
++        .await;
++        let state_table_r = StateTable::from_table_catalog(
++            &gen_pbtable(
++                TableId::new(11),
++                vec![ColumnDesc::unnamed(ColumnId::new(0), DataType::Int64)],
++                vec![],
++                vec![],
++                0,
++            ),
++            store,
++            None,
++        )
++        .await;
++        let schema_l = Schema {
++            fields: vec![Field::unnamed(DataType::Int64), Field::unnamed(DataType::Int64)],
++        };
++        let schema_r = Schema {
++            fields: vec![Field::unnamed(DataType::Int64)],
++        };
++        let (tx_l, source_l) = MockSource::channel();
++        let source_l = source_l.into_executor(schema_l, vec![0, 1]);
++        let (tx_r, source_r) = MockSource::channel();
++        let source_r = source_r.into_executor(schema_r, vec![]);
++        let ctx = ActorContext::for_test(124);
++        let eval_error_report = ActorEvalErrorReport {
++            actor_context: ctx.clone(),
++            identity: "DynamicFilterExecutor".into(),
++        };
++        let executor = DynamicFilterExecutor::<MemoryStateStore>::new(
++            ctx,
++            eval_error_report,
++            source_l.schema().clone(),
++            source_l,
++            source_r,
++            0,
++            PbExprNodeType::GreaterThan,
++            state_table_l,
++            state_table_r,
++            Arc::new(StreamingMetrics::unused()),
++            1024,
++            false,
++        );
++        (tx_l, tx_r, executor.boxed().execute())
++    }
++
++    #[tokio::test]
++    async fn test_dynamic_filter_hot_timestamp_composite_pk_resume() -> StreamExecutorResult<()> {
++        let row_count = 8192_i64;
++        let mem_store = MemoryStateStore::new();
++        let (mut tx_l, mut tx_r, mut dynamic_filter) = create_composite_executor(mem_store).await;
++        tx_l.push_barrier(test_epoch(1), false);
++        tx_r.push_barrier(test_epoch(1), false);
++        dynamic_filter.next_unwrap_ready_barrier()?;
++        tx_r.push_chunk(chunk_i64('+', [0]));
++        tx_l.push_chunk(chunk_pair('+', 1000, 1..=row_count));
++        tx_l.push_barrier(test_epoch(2), false);
++        tx_r.push_barrier(test_epoch(2), false);
++        let mut inserted = 0;
++        while inserted < row_count as usize {
++            inserted += collect_until_barrier(&mut dynamic_filter).await?.len();
++            if inserted < row_count as usize {
++                tx_l.push_barrier(test_epoch(3), false);
++                tx_r.push_barrier(test_epoch(3), false);
++            }
++        }
++        tx_r.push_chunk(chunk_i64('-', [0]));
++        tx_r.push_chunk(chunk_i64('+', [2000]));
++        let mut epochs: Vec<Vec<(Op, i64)>> = Vec::new();
++        let mut total = 0;
++        for epoch in 4..200_u64 {
++            tx_l.push_barrier(test_epoch(epoch), false);
++            tx_r.push_barrier(test_epoch(epoch), false);
++            let mut rows = Vec::new();
++            loop {
++                let message = tokio::time::timeout(std::time::Duration::from_secs(30), dynamic_filter.next())
++                    .await
++                    .expect("dynamic filter output timed out")
++                    .expect("dynamic filter stream terminated")?;
++                match message {
++                    Message::Chunk(chunk) => {
++                        for (op, row) in chunk.compact_vis().rows() {
++                            let Some(ScalarRefImpl::Int64(created_at)) = row.datum_at(0) else {
++                                panic!("expected created_at, got {row:?}");
++                            };
++                            let Some(ScalarRefImpl::Int64(id)) = row.datum_at(1) else {
++                                panic!("expected id, got {row:?}");
++                            };
++                            assert_eq!(created_at, 1000);
++                            rows.push((op, id));
++                        }
++                    }
++                    Message::Barrier(_) => break,
++                    Message::Watermark(_) => {}
++                }
++            }
++            assert!(rows.len() <= EPOCH_ROW_BUDGET);
++            total += rows.len();
++            epochs.push(rows);
++            if total >= row_count as usize {
++                break;
++            }
++        }
++        assert!(epochs.len() > 1);
++        assert_complete_without_duplicates(&epochs, Op::Delete, 1..=row_count);
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn test_dynamic_filter_update_delete_during_pending_scan() -> StreamExecutorResult<()> {
++        let row_count = 5000;
++        let (_store, mut tx_l, mut tx_r, mut dynamic_filter) =
++            setup_visible_rows(row_count).await?;
++        tx_r.push_chunk(chunk_i64('-', [0]));
++        tx_r.push_chunk(chunk_i64('+', [row_count + 1]));
++        tx_l.push_barrier(test_epoch(3), false);
++        tx_r.push_barrier(test_epoch(3), false);
++        let first = collect_until_barrier(&mut dynamic_filter).await?;
++        assert!(first.len() <= EPOCH_ROW_BUDGET);
++        tx_l.push_chunk(chunk_i64('-', [row_count]));
++        tx_l.push_chunk(StreamChunk::from_pretty(" I\nU- 4999\nU+ 9999"));
++        let mut epochs = vec![first];
++        let mut total: usize = epochs.iter().map(Vec::len).sum();
++        for epoch in 4..200_u64 {
++            if total >= row_count as usize {
++                break;
++            }
++            tx_l.push_barrier(test_epoch(epoch), false);
++            tx_r.push_barrier(test_epoch(epoch), false);
++            let rows = collect_until_barrier(&mut dynamic_filter).await?;
++            assert!(rows.len() <= EPOCH_ROW_BUDGET + 2);
++            total += rows.len();
++            epochs.push(rows);
++        }
++        let mut deleted: Vec<i64> = epochs
++            .iter()
++            .flatten()
++            .filter(|(op, _)| *op == Op::Delete)
++            .map(|(_, v)| *v)
++            .collect();
++        deleted.sort_unstable();
++        deleted.dedup();
++        assert!(deleted.iter().all(|v| (1..=row_count).contains(v)));
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn test_dynamic_filter_watermark_does_not_clean_pending_scan() -> StreamExecutorResult<()> {
++        let row_count = 5000;
++        let mem_store = MemoryStateStore::new();
++        let (mut tx_l, mut tx_r, mut dynamic_filter) =
++            create_executor(PbExprNodeType::GreaterThan, mem_store.clone(), true).await;
++        tx_l.push_barrier(test_epoch(1), false);
++        tx_r.push_barrier(test_epoch(1), false);
++        dynamic_filter.next_unwrap_ready_barrier()?;
++        tx_r.push_chunk(chunk_i64('+', [0]));
++        tx_l.push_chunk(chunk_i64('+', 1..=row_count));
++        tx_l.push_barrier(test_epoch(2), false);
++        tx_r.push_barrier(test_epoch(2), false);
++        assert_eq!(collect_until_barrier(&mut dynamic_filter).await?.len(), row_count as usize);
++        tx_r.push_chunk(chunk_i64('-', [0]));
++        tx_r.push_chunk(chunk_i64('+', [row_count + 1]));
++        tx_r.push_int64_watermark(0, row_count + 1);
++        tx_l.push_barrier(test_epoch(3), false);
++        tx_r.push_barrier(test_epoch(3), false);
++        let first = collect_until_barrier(&mut dynamic_filter).await?;
++        assert!(first.len() <= EPOCH_ROW_BUDGET);
++        let table = BatchTable::for_test(
++            mem_store.clone(),
++            TableId::new(0),
++            vec![ColumnDesc::unnamed(ColumnId::new(0), DataType::Int64)],
++            vec![OrderType::ascending()],
++            vec![0],
++            vec![0],
++        );
++        assert!(in_table(&table, row_count).await);
++        Ok(())
++    }
++
++    #[tokio::test]
++    async fn test_dynamic_filter_multi_vnode_recovery_resume() -> StreamExecutorResult<()> {
++        let row_count = 5000;
++        let (mem_store, mut tx_l, mut tx_r, mut dynamic_filter) =
++            setup_visible_rows(row_count).await?;
++        tx_r.push_chunk(chunk_i64('-', [0]));
++        tx_r.push_chunk(chunk_i64('+', [row_count + 1]));
++        tx_l.push_barrier(test_epoch(3), false);
++        tx_r.push_barrier(test_epoch(3), false);
++        let first = collect_until_barrier(&mut dynamic_filter).await?;
++        assert!(first.len() <= EPOCH_ROW_BUDGET);
++        drop(tx_l);
++        drop(tx_r);
++        drop(dynamic_filter);
++        let (mut tx_l, mut tx_r, mut dynamic_filter) =
++            create_executor(PbExprNodeType::GreaterThan, mem_store, false).await;
++        tx_l.push_barrier(test_epoch(3), false);
++        tx_r.push_barrier(test_epoch(3), false);
++        dynamic_filter.next_unwrap_ready_barrier()?;
++        let remaining = drive_until_complete(
++            &mut tx_l,
++            &mut tx_r,
++            &mut dynamic_filter,
++            4,
++            row_count as usize - first.len(),
++        )
++        .await?;
++        assert!(remaining.iter().all(|rows| rows.len() <= EPOCH_ROW_BUDGET));
++        let mut epochs = vec![first];
++        epochs.extend(remaining);
++        assert_complete_without_duplicates(&epochs, Op::Delete, 1..=row_count);
++        Ok(())
++    }
+ }
