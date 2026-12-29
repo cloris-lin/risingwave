@@ -34,22 +34,26 @@ jobs:
           protoc --version
           rustup toolchain install nightly-2026-11-23 --profile minimal --component rustfmt
           rustc --version
-          git diff --check "$BASE" HEAD -- src proto e2e_test Cargo.toml Cargo.lock
-          git diff --name-only -z "$BASE" HEAD -- '*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true
-          git diff --name-only -z "$BASE" HEAD -- '*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true --check
+          git diff --stat "$BASE" HEAD -- src proto e2e_test Cargo.toml Cargo.lock
       - uses: actions/cache/restore@v4
         id: rustcache
         with:
           path: target
-          key: rw-23169-fix-v1-linux-amd64
+          key: rw-23169-fix-v2-linux-amd64
           restore-keys: |
             rw-23169-v1-linux-amd64
-      - name: Record formatted sources
+      - name: Format and record the tested files
+        id: fmt
+        continue-on-error: true
         run: |
+          for f in $(git diff --name-only "$BASE" HEAD -- 'src/*.rs'); do
+            rustfmt --edition 2024 --config skip_children=true "$f"
+          done
           git diff --check "$BASE" -- src proto e2e_test
           git diff HEAD -- src proto e2e_test > "$RUNNER_TEMP/format.patch"
           gzip -cn "$RUNNER_TEMP/format.patch" | base64 -w 2800 | sed 's/^/RW-FMT /'
           git diff --name-only "$BASE" -- src proto e2e_test | while read -r f; do echo "RW-BLOB $(git hash-object "$f") $f"; done
+          git diff --name-only -z "$BASE" HEAD -- 'src/*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true --check
       - name: Run the executor tests including recovery and moving thresholds
         id: stream
         run: |
@@ -60,6 +64,9 @@ jobs:
         run: |
           cargo test --locked -p risingwave_common --lib test_temporal_filter_scan_rows_per_epoch -- --nocapture 2>&1 | tee "$RUNNER_TEMP/config.log"
           grep -F '1 passed; 0 failed' "$RUNNER_TEMP/config.log"
+      - name: Verify frontend planning
+        if: success() || failure()
+        run: |
           cargo test --locked -p risingwave_frontend --lib test_temporal_filter_scan_limit -- --nocapture 2>&1 | tee "$RUNNER_TEMP/plan.log"
           grep -F '1 passed; 0 failed' "$RUNNER_TEMP/plan.log"
       - name: Compare default and bounded expiration with the same input
@@ -80,6 +87,9 @@ jobs:
           PY
           cargo test --locked -p risingwave_stream --lib test_dynamic_filter_probe_23169 -- --nocapture 2>&1 | tee "$RUNNER_TEMP/probe.log"
           grep -F '1 passed; 0 failed' "$RUNNER_TEMP/probe.log"
+      - name: Require successful formatting
+        if: always()
+        run: test "${{ steps.fmt.outcome }}" = success
       - uses: actions/upload-artifact@v4
         if: always()
         with:

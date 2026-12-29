@@ -404,9 +404,10 @@ pub struct SessionConfig {
     #[parameter(default = DISABLE_SINK_RATE_LIMIT)]
     sink_rate_limit: i32,
 
-    /// Limit expiration retractions per actor per epoch for eligible `>=` temporal filters
+    /// Limit expiration retractions per actor per ordinary epoch for eligible `>=` temporal filters
     /// in streaming jobs created in this session. Expired rows may remain visible downstream
-    /// until the scan catches up. The default of 0 disables the limit.
+    /// until the scan catches up. Vnode handoff drains outstanding work before reassignment.
+    /// The default of 0 disables the limit.
     #[serde(default)]
     #[parameter(default = 0u32)]
     streaming_temporal_filter_scan_rows_per_epoch: u32,

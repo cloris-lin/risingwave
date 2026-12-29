@@ -103,6 +103,7 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
         chunk: &StreamChunk,
         filter_condition: Option<NonStrictExpression>,
         below_watermark_condition: Option<NonStrictExpression>,
+        pending: bool,
     ) -> Result<(Vec<Op>, Bitmap), StreamExecutorError> {
         let mut new_ops = Vec::with_capacity(chunk.capacity());
         let mut new_visibility = BitmapBuilder::with_capacity(chunk.capacity());
@@ -149,7 +150,7 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
             // can be waiting for its retraction. Check its full key before applying
             // a concurrent delete or the old half of an update.
             let track_visible = self.temporal_filter_scan_limit != 0 && filter_results.is_some();
-            if track_visible && !satisfied_dyn_filter_cond && left_val.is_some()
+            if pending && !satisfied_dyn_filter_cond && left_val.is_some()
                 && matches!(op, Op::Delete | Op::UpdateDelete)
             {
                 satisfied_dyn_filter_cond = self.left_table.exists(row.project(self.left_table.pk_indices())).await?;
@@ -362,7 +363,7 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
         let mut stream_chunk_builder =
             StreamChunkBuilder::new(self.chunk_size, self.schema.data_types());
 
-        // Recovery and vnode transfers may bring in unfinished work even if
+        // Recovery may bring back unfinished work even if
         // DATE_TRUNC leaves the RHS unchanged for many subsequent epochs.
         let bounded = self.temporal_filter_scan_limit != 0;
         let mut pending = bounded && matches!(committed_rhs_value, Some(Some(_)));
@@ -398,7 +399,7 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
                     };
 
                     let (new_ops, new_visibility) = self
-                        .apply_batch(&chunk, filter_condition, below_watermark_condition)
+                        .apply_batch(&chunk, filter_condition, below_watermark_condition, pending)
                         .await?;
 
                     let columns = chunk.into_parts().0.into_parts().0;
@@ -451,15 +452,22 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
                     }
                 }
                 AlignedMessage::Barrier(barrier) => {
+                    let update_vnode_bitmap = barrier.as_update_vnode_bitmap(self.ctx.id);
                     let curr: Datum = staging_rhs_value.clone().flatten();
                     let prev: Datum = committed_rhs_value.flatten();
                     if prev != curr || pending {
                         // The remaining left rows are the durable queue. In particular
                         // no timestamp-only cursor can split a group of equal keys.
+                        // A new owner may already have emitted a higher watermark.
+                        // Drain before handing off vnodes, including a retiring actor.
+                        let handoff = update_vnode_bitmap.is_some() || barrier.is_stop(self.ctx.id);
                         let (range, is_insert, expiring) = match (&prev, &curr) {
                             (Some(_), Some(cutoff)) if bounded => {
-                                ((Unbounded, Excluded(cutoff.clone())), false, true)
+                                ((Unbounded, Excluded(cutoff.clone())), false, !handoff)
                             }
+                            // A NULL predicate hides every visible row, including the
+                            // pending suffix below the previous cutoff.
+                            (Some(_), None) if pending => ((Unbounded, Unbounded), false, false),
                             _ => {
                                 let (range, _, is_insert) = self.get_range(&curr, prev);
                                 (range, is_insert, false)
@@ -546,8 +554,6 @@ impl<S: StateStore> DynamicFilterExecutor<S> {
                     committed_rhs_row.clone_from(&staging_rhs_row);
                     committed_rhs_value = Some(curr);
 
-                    let update_vnode_bitmap = barrier.as_update_vnode_bitmap(self.ctx.id);
-                    pending |= bounded && update_vnode_bitmap.is_some() && matches!(committed_rhs_value, Some(Some(_)));
                     yield Message::Barrier(barrier);
 
                     // Update the vnode bitmap for the left state table if asked.
@@ -735,8 +741,13 @@ mod tests {
         }
 
         async fn epoch(&mut self, n: u64) -> StreamExecutorResult<Vec<(Op, i64, i64)>> {
-            self.left.push_barrier(test_epoch(n), false);
-            self.right.push_barrier(test_epoch(n), false);
+            self.barrier(Barrier::new_test_barrier(test_epoch(n))).await
+        }
+
+        async fn barrier(&mut self, barrier: Barrier) -> StreamExecutorResult<Vec<(Op, i64, i64)>> {
+            let expected_epoch = barrier.epoch.curr;
+            self.left.send_barrier(barrier.clone());
+            self.right.send_barrier(barrier);
             let mut changes = vec![];
             loop {
                 let msg = tokio::time::timeout(
@@ -748,7 +759,7 @@ mod tests {
                 .expect("dynamic filter terminated")?;
                 match msg {
                     Message::Barrier(b) => {
-                        assert_eq!(b.epoch.curr, test_epoch(n));
+                        assert_eq!(b.epoch.curr, expected_epoch);
                         return Ok(changes);
                     }
                     Message::Chunk(chunk) => {
@@ -823,6 +834,27 @@ mod tests {
         // The row exactly at the inclusive cutoff must still be visible.
         filter.left.push_chunk(StreamChunk::from_pretty("I I\n- 20 9"));
         assert_eq!(filter.epoch(n + 1).await?, vec![(Op::Delete, 20, 9)]);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_dynamic_filter_temporal_handoff() -> StreamExecutorResult<()> {
+        use crate::executor::UpdateMutation;
+
+        let mut filter = TemporalFilter::new(MemoryStateStore::new()).await;
+        let mut deleted = filter.start_expiration().await?;
+        let bitmap = Bitmap::from_iter([true, true, false, false]);
+        let mut update = UpdateMutation::default();
+        update.vnode_bitmaps.insert(124.into(), Arc::new(bitmap));
+        let handoff = Barrier::new_test_barrier(test_epoch(5)).with_mutation(Mutation::Update(update));
+        for (op, ts, id) in filter.barrier(handoff).await? {
+            assert_eq!((op, ts), (Op::Delete, 10));
+            deleted.push(id);
+        }
+        deleted.sort_unstable();
+        assert_eq!(deleted, (1..=8).collect::<Vec<_>>());
+        assert_eq!(filter.watermark, Some(20));
+        assert!(filter.epoch(6).await?.is_empty());
         Ok(())
     }
 
