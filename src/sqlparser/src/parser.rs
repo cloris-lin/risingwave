@@ -6949,7 +6949,12 @@ mod tests {
 
     #[test]
     fn test_grouping_list_lookahead() {
-        for sql in ["(a, (b, c)), d", "(a, ')') HAVING true", "()", "(ROW(a, b))"] {
+        for sql in [
+            "(a, (b, c)), d",
+            "(a, ')') HAVING true",
+            "()",
+            "(ROW(a, b))",
+        ] {
             run_parser_method(sql, |parser| {
                 assert!(parser.starts_grouping_list().unwrap(), "{sql}");
                 assert_eq!(parser.peek_token(), Token::LParen);

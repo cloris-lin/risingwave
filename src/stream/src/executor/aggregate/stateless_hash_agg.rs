@@ -300,7 +300,10 @@ mod tests {
             assert_matches!(exec.next().await.unwrap().unwrap(), Message::Barrier(_));
         }
         let next = exec.next().await.unwrap().unwrap().into_chunk().unwrap();
-        assert_eq!(next, StreamChunk::from_pretty("I I I I I I\n+ 7 . 1 50 50 50"));
+        assert_eq!(
+            next,
+            StreamChunk::from_pretty("I I I I I I\n+ 7 . 1 50 50 50")
+        );
         assert_matches!(exec.next().await.unwrap().unwrap(), Message::Barrier(_));
         result
     }
@@ -383,7 +386,10 @@ mod tests {
                 tx.push_chunk(StreamChunk::from_rows(&rows, &types));
             }
             tx.push_barrier(test_epoch(2), false);
-            assert!(matches!(exec.next().await.unwrap().unwrap(), Message::Barrier(_)));
+            assert!(matches!(
+                exec.next().await.unwrap().unwrap(),
+                Message::Barrier(_)
+            ));
             loop {
                 match exec.next().await.unwrap().unwrap() {
                     Message::Chunk(chunk) => {
