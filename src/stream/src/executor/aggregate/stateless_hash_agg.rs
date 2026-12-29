@@ -1,0 +1,266 @@
+// Copyright 2026 RisingWave Labs
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
+
+use itertools::Itertools;
+use risingwave_common::array::Op;
+use risingwave_common::types::ToOwnedDatum;
+use risingwave_common::util::iter_util::ZipEqFast;
+use risingwave_expr::aggregate::{
+    AggCall, AggregateState, BoxedAggregateFunction, build_append_only,
+};
+
+use super::agg_call_filter_res;
+use crate::executor::prelude::*;
+
+type Groups = HashMap<OwnedRow, Vec<AggregateState>>;
+
+/// Local combiner for append-only grouped aggregates. Only the downstream
+/// aggregate owns persistent state. It combines any number of partial rows
+/// for the same key, so a full buffer can be flushed before the next barrier.
+pub struct StatelessHashAggExecutor {
+    input: Executor,
+    schema: Schema,
+    aggs: Vec<BoxedAggregateFunction>,
+    agg_calls: Vec<AggCall>,
+    group_key_indices: Vec<usize>,
+    chunk_size: usize,
+}
+
+impl Execute for StatelessHashAggExecutor {
+    fn execute(self: Box<Self>) -> BoxedMessageStream {
+        self.execute_inner().boxed()
+    }
+}
+
+impl StatelessHashAggExecutor {
+    pub fn new(
+        input: Executor,
+        schema: Schema,
+        agg_calls: Vec<AggCall>,
+        group_key_indices: Vec<usize>,
+        chunk_size: usize,
+    ) -> StreamResult<Self> {
+        let aggs = agg_calls.iter().map(build_append_only).try_collect()?;
+        Ok(Self {
+            input,
+            schema,
+            aggs,
+            agg_calls,
+            group_key_indices,
+            chunk_size,
+        })
+    }
+
+    async fn flush(
+        groups: &mut Groups,
+        aggs: &[BoxedAggregateFunction],
+        schema: &Schema,
+    ) -> StreamExecutorResult<StreamChunk> {
+        let mut rows = Vec::with_capacity(groups.len());
+        for (key, states) in groups.drain() {
+            let mut row = key.into_inner().into_vec();
+            for (agg, state) in aggs.iter().zip_eq_fast(&states) {
+                row.push(agg.get_result(state).await?);
+            }
+            rows.push((Op::Insert, OwnedRow::new(row)));
+        }
+        Ok(StreamChunk::from_rows(&rows, &schema.data_types()))
+    }
+
+    #[try_stream(ok = Message, error = StreamExecutorError)]
+    async fn execute_inner(self) {
+        let Self {
+            input,
+            schema,
+            aggs,
+            agg_calls,
+            group_key_indices,
+            chunk_size,
+        } = self;
+        let input = input.execute();
+        let mut groups = Groups::new();
+        let mut watermarks = vec![None; group_key_indices.len()];
+
+        #[for_await]
+        for msg in input {
+            match msg? {
+                Message::Watermark(watermark) => {
+                    if let Some(watermark) = watermark.transform_with_indices(&group_key_indices) {
+                        let idx = watermark.col_idx;
+                        watermarks[idx] = Some(watermark);
+                    }
+                }
+                Message::Chunk(chunk) => {
+                    // Pack visible rows into contiguous ranges. Avoid a full-sized
+                    // bitmap per group and evaluate each filter once per chunk.
+                    let mut by_key: HashMap<OwnedRow, Vec<usize>> = HashMap::new();
+                    for (op, row) in chunk.rows() {
+                        debug_assert_eq!(op, Op::Insert);
+                        let key = OwnedRow::new(
+                            group_key_indices
+                                .iter()
+                                .map(|&idx| row.datum_at(idx).to_owned_datum())
+                                .collect(),
+                        );
+                        by_key.entry(key).or_default().push(row.index());
+                    }
+                    if by_key.is_empty() {
+                        continue;
+                    }
+                    let mut indices = Vec::with_capacity(chunk.cardinality());
+                    let mut ranges = Vec::with_capacity(by_key.len());
+                    for (key, rows) in by_key {
+                        let start = indices.len();
+                        indices.extend(rows);
+                        ranges.push((key, start..indices.len()));
+                    }
+                    let packed = if ranges.len() == 1 && indices.len() == chunk.capacity() {
+                        chunk
+                    } else {
+                        StreamChunk::from_parts(
+                            vec![Op::Insert; indices.len()],
+                            chunk.data_chunk().reorder_rows(&indices),
+                        )
+                    };
+                    let mut inputs = Vec::with_capacity(agg_calls.len());
+                    for call in &agg_calls {
+                        let vis = agg_call_filter_res(call, &packed).await?;
+                        inputs.push(packed.project_with_vis(call.args.val_indices(), vis));
+                    }
+                    for (key, range) in ranges {
+                        let states = match groups.entry(key) {
+                            Entry::Occupied(entry) => entry.into_mut(),
+                            Entry::Vacant(entry) => entry.insert(
+                                aggs.iter().map(|agg| agg.create_state()).try_collect()?,
+                            ),
+                        };
+                        for ((agg, state), input) in
+                            aggs.iter().zip_eq_fast(states).zip_eq_fast(&inputs)
+                        {
+                            agg.update_range(state, input, range.clone()).await?;
+                        }
+                        if groups.len() >= chunk_size {
+                            yield Message::Chunk(Self::flush(&mut groups, &aggs, &schema).await?);
+                        }
+                    }
+                }
+                Message::Barrier(barrier) => {
+                    if !groups.is_empty() {
+                        yield Message::Chunk(Self::flush(&mut groups, &aggs, &schema).await?);
+                    }
+                    // Partial rows must reach the downstream state table before it
+                    // can advance its watermark and evict completed groups.
+                    for watermark in watermarks.iter_mut().filter_map(Option::take) {
+                        yield Message::Watermark(watermark);
+                    }
+                    yield Message::Barrier(barrier);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use assert_matches::assert_matches;
+    use risingwave_common::array::stream_chunk::StreamChunkTestExt;
+    use risingwave_common::catalog::Field;
+    use risingwave_common::util::epoch::test_epoch;
+
+    use super::*;
+    use crate::executor::test_utils::MockSource;
+    use crate::executor::test_utils::agg_executor::generate_agg_schema;
+
+    fn input_schema() -> Schema {
+        Schema::new(vec![Field::unnamed(DataType::Int64); 2])
+    }
+
+    fn run(source: Executor, chunk_size: usize) -> BoxedMessageStream {
+        let calls = vec![
+            AggCall::from_pretty("(count:int8)"),
+            AggCall::from_pretty("(sum:int8 $0:int8)"),
+        ];
+        let schema = generate_agg_schema(&source, &calls, Some(&[1]));
+        StatelessHashAggExecutor::new(source, schema, calls, vec![1], chunk_size)
+            .unwrap()
+            .boxed()
+            .execute()
+    }
+
+    #[tokio::test]
+    async fn test_empty_epoch() {
+        let (mut tx, source) = MockSource::channel();
+        let mut exec = run(source.into_executor(input_schema(), vec![0]), 16);
+        tx.push_barrier(test_epoch(1), false);
+        tx.push_barrier(test_epoch(2), false);
+        for _ in 0..2 {
+            assert_matches!(exec.next().await.unwrap().unwrap(), Message::Barrier(_));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_grouped_partial_per_epoch() {
+        let (mut tx, source) = MockSource::channel();
+        let mut exec = run(source.into_executor(input_schema(), vec![0]), 16);
+        tx.push_barrier(test_epoch(1), false);
+        tx.push_chunk(StreamChunk::from_pretty(
+            " I I
+            + 10 1
+            + 20 2
+            + 30 1
+            + 99 2 D",
+        ));
+        tx.push_chunk(StreamChunk::from_pretty("I I\n+ 4 2"));
+        tx.push_barrier(test_epoch(2), false);
+        tx.push_chunk(StreamChunk::from_pretty("I I\n+ 5 1\n+ 7 3"));
+        tx.push_barrier(test_epoch(3), false);
+
+        assert_matches!(exec.next().await.unwrap().unwrap(), Message::Barrier(_));
+        for expected in ["I I I\n+ 1 2 40\n+ 2 2 24", "I I I\n+ 1 1 5\n+ 3 1 7"] {
+            let chunk = exec.next().await.unwrap().unwrap().into_chunk().unwrap();
+            assert_eq!(chunk.sort_rows(), StreamChunk::from_pretty(expected));
+            assert_matches!(exec.next().await.unwrap().unwrap(), Message::Barrier(_));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_watermark_follows_all_partials() {
+        let (mut tx, source) = MockSource::channel();
+        let mut exec = run(source.into_executor(input_schema(), vec![0]), 2);
+        tx.push_barrier(test_epoch(1), false);
+        tx.push_chunk(StreamChunk::from_pretty("I I\n+ 10 1\n+ 20 2\n+ 30 3"));
+        tx.push_int64_watermark(0, 11);
+        tx.push_int64_watermark(1, 4);
+        tx.push_int64_watermark(1, 5);
+        tx.push_barrier(test_epoch(2), false);
+
+        assert_matches!(exec.next().await.unwrap().unwrap(), Message::Barrier(_));
+        let first = exec.next().await.unwrap().unwrap().into_chunk().unwrap();
+        let last = exec.next().await.unwrap().unwrap().into_chunk().unwrap();
+        assert_eq!((first.cardinality(), last.cardinality()), (2, 1));
+        assert_eq!(
+            StreamChunk::concat(vec![first, last]).sort_rows(),
+            StreamChunk::from_pretty("I I I\n+ 1 1 10\n+ 2 1 20\n+ 3 1 30")
+        );
+        let Message::Watermark(watermark) = exec.next().await.unwrap().unwrap() else {
+            panic!("expected a watermark after the last partial");
+        };
+        assert_eq!(watermark.col_idx, 0);
+        assert_eq!(watermark.val, ScalarImpl::Int64(5));
+        assert_matches!(exec.next().await.unwrap().unwrap(), Message::Barrier(_));
+    }
+}
