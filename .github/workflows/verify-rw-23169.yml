@@ -1,4 +1,4 @@
-name: Verify RisingWave 23169
+name: Verify temporal filter fix 23169
 on:
   push:
     branches: ['verify/rw-23169-20261230']
@@ -41,22 +41,55 @@ jobs:
         id: rustcache
         with:
           path: target
-          key: rw-23169-v1-linux-amd64
-      - name: Apply the original 11-test patch and run all dynamic filter tests
+          key: rw-23169-fix-v1-linux-amd64
+          restore-keys: |
+            rw-23169-v1-linux-amd64
+      - name: Record formatted sources
         run: |
-          set -euo pipefail
-          echo "6fb603a1e403ca0e72fbcd16460892ed04aa9ee74237bd872f274378cee9f7b6  verify-23169.patch" | sha256sum -c -
-          git apply --check verify-23169.patch
-          git apply verify-23169.patch
-          git diff --stat
-          git hash-object src/stream/src/executor/dynamic_filter.rs
-          cargo test --locked -p risingwave_stream --lib executor::dynamic_filter::tests:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/repro.log"
+          git diff --check "$BASE" -- src proto e2e_test
+          git diff HEAD -- src proto e2e_test > "$RUNNER_TEMP/format.patch"
+          gzip -cn "$RUNNER_TEMP/format.patch" | base64 -w 2800 | sed 's/^/RW-FMT /'
+          git diff --name-only "$BASE" -- src proto e2e_test | while read -r f; do echo "RW-BLOB $(git hash-object "$f") $f"; done
+      - name: Run the executor tests including recovery and moving thresholds
+        id: stream
+        run: |
+          cargo test --locked -p risingwave_stream --lib executor::dynamic_filter::tests:: -- --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/stream.log"
+          grep -F 'test_dynamic_filter_temporal_resume_hot_timestamp ... ok' "$RUNNER_TEMP/stream.log"
+      - name: Check session settings and planner eligibility
+        if: success() || failure()
+        run: |
+          cargo test --locked -p risingwave_common --lib test_temporal_filter_scan_rows_per_epoch -- --nocapture 2>&1 | tee "$RUNNER_TEMP/config.log"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/config.log"
+          cargo test --locked -p risingwave_frontend --lib test_temporal_filter_scan_limit -- --nocapture 2>&1 | tee "$RUNNER_TEMP/plan.log"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/plan.log"
+      - name: Compare default and bounded expiration with the same input
+        if: always() && steps.stream.outcome == 'success'
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          import re
+          p=Path('src/stream/src/executor/dynamic_filter.rs')
+          s=p.read_text()
+          a=s.index('async fn new(store: MemoryStateStore) -> Self {',s.index('impl TemporalFilter'))
+          b=s.index('async fn epoch(',a)
+          helper=s[a:b].replace('new(store: MemoryStateStore)', 'for_probe(store: MemoryStateStore, limit: u32, chunk_size: usize)').replace('with_temporal_filter_scan_limit(3)','with_temporal_filter_scan_limit(limit)')
+          helper=re.sub(r'(?m)^ +2,\n( +true,)',r'                chunk_size,\n\1',helper)
+          assert 'chunk_size,\n' in helper
+          s=s[:b]+helper+s[b:]
+          p.write_text(s[:s.rindex('}')]+Path('probe-23169.rs').read_text()+'}\n')
+          PY
+          cargo test --locked -p risingwave_stream --lib test_dynamic_filter_probe_23169 -- --nocapture 2>&1 | tee "$RUNNER_TEMP/probe.log"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/probe.log"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: native-reproduction
-          path: ${{ runner.temp }}/repro.log
-          if-no-files-found: warn
+          name: evidence-23169
+          path: |
+            ${{ runner.temp }}/format.patch
+            ${{ runner.temp }}/stream.log
+            ${{ runner.temp }}/config.log
+            ${{ runner.temp }}/plan.log
+            ${{ runner.temp }}/probe.log
       - uses: actions/cache/save@v4
         if: always() && steps.rustcache.outcome == 'success' && steps.rustcache.outputs.cache-hit != 'true'
         continue-on-error: true
