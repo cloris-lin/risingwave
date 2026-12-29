@@ -1,0 +1,94 @@
+name: Verify RisingWave 19623
+on:
+  push:
+    branches: ['verify/rw-19623-20261229']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'cloris-lin/risingwave'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '5'
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '4'
+      BASE: 81299456436e724a444ebf20a5b65b64817360ec
+      TESTDIR: src/frontend/planner_test/tests/testdata
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 24
+          persist-credentials: false
+      - name: Prepare the pinned toolchain and native dependencies
+        run: |
+          set -euo pipefail
+          df -h .
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends protobuf-compiler libprotobuf-dev lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
+          protoc --version
+          rustup toolchain install nightly-2026-11-23 --profile minimal --component rustfmt
+          rustc --version
+          git diff --check "$BASE" HEAD -- src proto e2e_test Cargo.toml Cargo.lock
+          git diff --name-only -z "$BASE" HEAD -- '*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true
+          git diff --name-only -z "$BASE" HEAD -- '*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true --check
+      - uses: actions/cache/restore@v4
+        id: rustcache
+        with:
+          path: target
+          key: rw-19623-v1-linux-amd64
+      - name: Confirm dependency isolation and both protobuf test suites
+        run: |
+          cargo tree --locked -p risingwave_expr_impl --prefix none > "$RUNNER_TEMP/deps"
+          grep '^risingwave_pb_shared ' "$RUNNER_TEMP/deps"
+          if grep '^risingwave_pb ' "$RUNNER_TEMP/deps"; then exit 1; fi
+          cargo test --locked -p risingwave_pb_shared -p risingwave_pb --lib
+      - name: Check both expression crates and measure incremental invalidation
+        run: |
+          cmd=(cargo check --locked -p risingwave_pb -p risingwave_common -p risingwave_expr -p risingwave_expr_impl)
+          "${cmd[@]}"
+          sleep 1
+          touch proto/task_service.proto
+          time "${cmd[@]}" --message-format=json > "$RUNNER_TEMP/after.json"
+          python3 - "$RUNNER_TEMP/after.json" <<'PY'
+          import sys,json
+          results={}
+          for line in open(sys.argv[1]):
+              ev=json.loads(line)
+              if ev.get('reason')=='compiler-artifact' and 'lib' in ev["target"]["kind"]:
+                  results[ev["target"]["name"]]=ev["fresh"]
+          for name in ['risingwave_pb','risingwave_pb_shared','risingwave_common','risingwave_expr','risingwave_expr_impl']:
+              print(name,'fresh',results.get(name))
+              assert results[name] == (name!='risingwave_pb'), name
+          PY
+      - name: Verify full facade consumers
+        run: cargo check --locked -p risingwave_frontend -p risingwave_stream
+      - name: Preserve generated changes and show checked files
+        if: always()
+        run: |
+          git diff --stat HEAD -- src proto e2e_test Cargo.toml Cargo.lock
+          git diff --binary HEAD -- src proto e2e_test Cargo.toml Cargo.lock > "$RUNNER_TEMP/verified-19623.patch"
+          echo BEGIN-PATCH
+          gzip -n -c "$RUNNER_TEMP/verified-19623.patch" | base64 -w 3300 | sed 's/^/RW-PATCH /'
+          echo END-PATCH
+          git diff --check "$BASE" -- src proto e2e_test Cargo.toml Cargo.lock
+          git diff --name-only "$BASE" -- src proto e2e_test Cargo.toml Cargo.lock | while read -r f; do echo "FILE $(git hash-object "$f") $f"; done
+          df -h .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: corrected-19623
+          path: ${{ runner.temp }}/verified-19623.patch
+          if-no-files-found: error
+      - uses: actions/cache/save@v4
+        if: always() && steps.rustcache.outcome == 'success' && steps.rustcache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: target
+          key: ${{ steps.rustcache.outputs.cache-primary-key }}
