@@ -1,0 +1,32 @@
+name: Materialize benchmark object store
+on:
+  push:
+    branches: ['verify/materialize-e2e-objstore']
+permissions:
+  contents: read
+jobs:
+  minio:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    if: github.repository == 'cloris-lin/risingwave'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: minio/minio
+          ref: 07c3a429bfed433e49018cb0f78a52145d4bedeb
+          persist-credentials: false
+      - name: Build pinned MinIO for local S3-compatible storage
+        run: |
+          go version
+          mkdir -p "$RUNNER_TEMP/objectstore"
+          git archive --prefix=minio/ HEAD | gzip > "$RUNNER_TEMP/objectstore/source.tar.gz"
+          cp LICENSE "$RUNNER_TEMP/objectstore/"
+          go build -mod=readonly -o "$RUNNER_TEMP/objectstore/minio" .
+          cd "$RUNNER_TEMP/objectstore"
+          ./minio --version
+          sha256sum minio > minio.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: local-objectstore
+          retention-days: 1
+          path: ${{ runner.temp }}/objectstore/
