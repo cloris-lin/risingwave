@@ -6977,7 +6977,8 @@ mod tests {
             "(ROW(a, b))",
         ] {
             run_parser_method(sql, |parser| {
-                assert!(parser.starts_grouping_list(&mut HashMap::new()).unwrap(), "{sql}");
+                let mut ends = HashMap::new();
+                assert!(parser.starts_grouping_list(&mut ends).unwrap(), "{sql}");
                 assert_eq!(parser.peek_token(), Token::LParen);
             });
         }
@@ -6992,7 +6993,8 @@ mod tests {
             "(a, b",
         ] {
             run_parser_method(sql, |parser| {
-                assert!(!parser.starts_grouping_list(&mut HashMap::new()).unwrap(), "{sql}");
+                let mut ends = HashMap::new();
+                assert!(!parser.starts_grouping_list(&mut ends).unwrap(), "{sql}");
                 assert_eq!(parser.peek_token(), Token::LParen);
             });
         }
