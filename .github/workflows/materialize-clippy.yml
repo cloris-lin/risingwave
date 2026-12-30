@@ -38,5 +38,6 @@ jobs:
       - name: Check changed crates using the repository nightly
         run: |
           rustup show active-toolchain
+          rustfmt --edition 2024 --config skip_children=true --check src/stream/src/executor/mview/cache.rs
           cargo clippy --version
           cargo clippy --locked -p risingwave_common -p risingwave_stream --lib --tests --no-deps -- -D warnings
