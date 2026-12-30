@@ -76,11 +76,9 @@ if [[ "$USE_MINIO" == 1 ]]; then
         echo "::add-mask::$MINIO_ROOT_USER"
         echo "::add-mask::$MINIO_ROOT_PASSWORD"
     fi
-    minio_tag=RELEASE.2025-09-07T16-13-09Z
-    minio_image="quay.io/minio/minio:$minio_tag"
-    if ! docker pull -q "$minio_image"; then minio_image="minio/minio:$minio_tag"; fi
-    docker run -d --rm --name rw-bench-minio -e MINIO_ROOT_USER -e MINIO_ROOT_PASSWORD \
-        -p 127.0.0.1:9000:9000 "$minio_image" server /data >/dev/null
+    minio_dir="$RUNNER_TEMP/objectstore"
+    (cd "$minio_dir" && sha256sum -c minio.sha256 && chmod +x minio)
+    MINIO_BROWSER=off "$minio_dir/minio" server --address 127.0.0.1:9000 "$bench_home/data" > "$bench_home/minio.log" 2>&1 &
     curl -fsS --retry 25 --retry-connrefused --retry-delay 1 --max-time 5 http://127.0.0.1:9000/minio/health/ready >/dev/null
     python3 - <<'PY'
 import os

@@ -17,6 +17,8 @@ jobs:
     env:
       MODE: smoke
       LIMIT: ${{ matrix.limit }}
+      USE_MINIO: '1'
+      ROWS: '311000'
       RW_TELEMETRY_ENABLED: 'false'
       RUST_BACKTRACE: '1'
       RUST_LOG: warn
@@ -24,16 +26,37 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: local-objectstore
+          run-id: 52795465382
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/objectstore
       - name: Measure PostgreSQL CDC to PostgreSQL upsert with Hummock
         shell: bash
         run: |
           set -euo pipefail
           source e2e/env.sh
           python3 -u e2e/run.py
+      - name: Report trial
+        if: always()
+        run: |
+          if test -s "$RUNNER_TEMP/evidence/summary.json"; then
+            python3 - "$RUNNER_TEMP/evidence/summary.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json,sys
+          d=json.load(open(sys.argv[1]))
+          print('### PostgreSQL CDC to PostgreSQL upsert')
+          print('| Measure | Value |')
+          print('|---|---:|')
+          for key,value in d.items():
+              if not isinstance(value,(dict,list)):
+                  print(f'| {key} | {value} |')
+          PY
+          fi
       - name: Diagnose trial failures
         if: failure()
         run: |
-          for f in "$RUNNER_TEMP"/{seed,delete}.log "$RUNNER_TEMP"/rw-env.*/postgres.log; do
+          for f in "$RUNNER_TEMP"/{seed,delete}.log "$RUNNER_TEMP"/rw-env.*/{postgres,minio}.log; do
             if [ -f "$f" ]; then
               echo "== $f"
               tail -90 "$f" | cut -c1-750

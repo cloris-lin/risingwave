@@ -8,6 +8,7 @@ from pathlib import Path
 
 import psycopg2
 from metrics import snapshot, summarize
+from observe import BarrierSeries
 
 temp = Path(os.environ['RUNNER_TEMP'])
 mode = os.environ['MODE']
@@ -136,6 +137,7 @@ def run():
     before=snapshot()
     dump('before',before)
     print('DATABASE',db_id,'TABLE',table_id,'SINK',sink_id)
+    series=BarrierSeries(db_id,before)
     started=time.monotonic()
     with pg.cursor() as cur:
         cur.execute("BEGIN")
@@ -150,6 +152,7 @@ def run():
     wait_for("SELECT NOT EXISTS(SELECT 1 FROM dst LIMIT 1)", True,900)
     # Capture the barrier that commits the last sink group.
     time.sleep(2)
+    series.stop()
     after=snapshot()
     dump('after',after)
     commit_groups = query(pg,"""SELECT pg_xact_commit_timestamp(xmin), count(*)
@@ -166,12 +169,16 @@ def run():
         lags.extend([(stamp-t0).total_seconds()]*count)
     dump("sink_commits",dict(source_commit=t0,sink_commit_groups=commit_groups))
     summary=summarize(before,after,table_id=table_id,sink_id=sink_id,database_id=db_id)
+    summary.update(series.result(after))
+    dump('barrier_series',dict(samples=series.seq,errors=series.errors))
     summary.update(rows=n,limit=limit,mode=mode,source_txn_s=txn_seconds,
           sink_first_s=lags[0],sink_p50_s=lags[(n-1)//2],sink_p99_s=lags[(n*99-1)//100],
           sink_last_s=lags[-1],sink_txns=len(commit_groups),remaining=0,topology=topology,
           verified_keys=n,storage=('MinIO' if os.environ.get('RW_STATE_STORE') else 'fs'))
     dump('summary',summary)
     print('E2E_RESULT', json.dumps({k:v for k,v in summary.items() if 'buckets' not in k},default=str))
+    assert any('MVIEW' in flags and par==4 for _,flags,par in topology), 'Expected four Materialize actors'
+    assert len(summary['actor_labels'])==4
     assert summary['barrier_count'] and summary['barrier_p99_s'] is not None, 'No barrier observations'
     assert summary['cache_total'] and summary['cache_total'] >= n, 'No evidence of old-row lookups'
 try:
