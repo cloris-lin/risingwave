@@ -24,7 +24,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
-      - name: Measure PostgreSQL CDC to PostgreSQL upsert with MinIO
+      - name: Measure PostgreSQL CDC to PostgreSQL upsert with Hummock
         shell: bash
         run: |
           set -euo pipefail

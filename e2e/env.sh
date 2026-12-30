@@ -3,7 +3,7 @@
 set +x
 set -euo pipefail
 : "${RUNNER_TEMP:?Missing runner workspace}"
-export MODE="${MODE:-bench}" USE_MINIO="${USE_MINIO:-1}"
+export MODE="${MODE:-bench}" USE_MINIO="${USE_MINIO:-0}"
 export JAVA_HOME="${JAVA_HOME_21_X64:-/usr/lib/jvm/java-21-openjdk-amd64}"
 export PATH="$JAVA_HOME/bin:/usr/lib/postgresql/16/bin:$PATH"
 export JVM_HEAP_SIZE=1g
