@@ -28,6 +28,8 @@ jobs:
       - name: Prepare the pinned toolchain and native dependencies
         run: |
           set -euo pipefail
+          test "$(git rev-parse "$BASE")" = "$BASE"
+          test "$(git diff --name-only "$BASE" HEAD -- src)" = src/expr/impl/src/window_function/aggregate.rs
           test "$(git hash-object src/expr/impl/src/window_function/aggregate.rs)" = cbddbf17dd8638118636d9a9edaeeb196a2430f7
           df -h .
           sudo apt-get -o Acquire::Retries=3 update -qq
@@ -81,7 +83,7 @@ jobs:
           grep -F 'test_session_aggregate_skips_recomputation ... FAILED' "$RUNNER_TEMP/dispatch.log"
           grep -F 'assertion ' "$RUNNER_TEMP/dispatch.log"
           echo 'Negative control detected bypassed SESSION dispatch.'
-      - name: Verify tested source was restored
+      - name: Confirm clean source after both negative controls
         run: |
           git diff --exit-code HEAD -- src
           test "$(git hash-object src/expr/impl/src/window_function/aggregate.rs)" = cbddbf17dd8638118636d9a9edaeeb196a2430f7
