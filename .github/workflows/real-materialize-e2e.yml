@@ -1,0 +1,47 @@
+name: Materialize smoke PG CDC v3.1.0
+on:
+  push:
+    branches: ['verify/materialize-smoke-20261231']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  measure:
+    if: github.repository == 'cloris-lin/risingwave'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 16
+    strategy:
+      fail-fast: false
+      matrix:
+        limit: [10]
+    env:
+      MODE: smoke
+      LIMIT: ${{ matrix.limit }}
+      RW_TELEMETRY_ENABLED: 'false'
+      RUST_BACKTRACE: '1'
+      RUST_LOG: warn
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Measure PostgreSQL CDC to PostgreSQL upsert with MinIO
+        shell: bash
+        run: |
+          set -euo pipefail
+          source e2e/env.sh
+          python3 -u e2e/run.py
+      - name: Diagnose trial failures
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP"/{seed,delete}.log "$RUNNER_TEMP"/rw-env.*/postgres.log; do
+            if [ -f "$f" ]; then
+              echo "== $f"
+              tail -90 "$f" | cut -c1-750
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pg-cdc-smoke-${{ matrix.limit }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: ignore
