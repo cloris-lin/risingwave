@@ -1142,7 +1142,11 @@ fn parse_select_group_by_parenthesized_list_and_row() {
 
 #[test]
 fn parse_select_group_by_subquery_suffixes() {
-    for expr in ["((SELECT 1))::int", "((SELECT 2)) /* ) */ + 1", "((a, b), c)::my_type"] {
+    for expr in [
+        "((SELECT 1))::int",
+        "((SELECT 2)) /* ) */ + 1",
+        "((a, b), c)::my_type",
+    ] {
         let sql = format!("SELECT 1 FROM t GROUP BY {expr}");
         let SetExpr::Select(select) = query(&sql, "").body else {
             panic!("expected SELECT");

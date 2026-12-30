@@ -1,4 +1,4 @@
-name: Verify RisingWave 14708
+name: Verify GROUP BY lookahead
 on:
   push:
     branches: ['verify/rw-14708-20261229']
@@ -36,7 +36,6 @@ jobs:
           rustup toolchain install nightly-2026-11-23 --profile minimal --component rustfmt
           rustc --version
           git diff --check "$BASE" HEAD -- src proto e2e_test Cargo.toml Cargo.lock
-          git diff --name-only -z "$BASE" HEAD -- '*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true
           git diff --name-only -z "$BASE" HEAD -- '*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true --check
       - uses: actions/cache/restore@v4
         id: rustcache
@@ -46,12 +45,73 @@ jobs:
       - name: Run SQL parser regression tests
         id: parser
         run: |
-          cargo test --locked -p risingwave_sqlparser --lib test_grouping_list_lookahead | tee "$RUNNER_TEMP/lookahead.log"
+          cargo test --locked -p risingwave_sqlparser --lib test_grouping_list | tee "$RUNNER_TEMP/lookahead.log"
+          grep -F 'test_grouping_list_nested_suffixes ... ok' "$RUNNER_TEMP/lookahead.log"
           grep -F 'test_grouping_list_lookahead ... ok' "$RUNNER_TEMP/lookahead.log"
           cargo test --locked -p risingwave_sqlparser --test sqlparser_common parse_select_group_by | tee "$RUNNER_TEMP/group.log"
           grep -F 'parse_select_group_by_subquery_suffixes ... ok' "$RUNNER_TEMP/group.log"
+      - name: Full parser suite
+        run: cargo test --locked -p risingwave_sqlparser
+      - name: Count subquery parses in the suffix cases on a temporary instrumented copy
+        run: |
+          file=src/sqlparser/src/parser.rs
+          cp "$file" "$RUNNER_TEMP/parsed.rs"
+          trap 'cp "$RUNNER_TEMP/parsed.rs" "$file"' EXIT
+          sed -i '/^[ ]*Expr::Subquery(Box::new(self.parse_query()?))$/i\                    eprintln!("RW_SCALAR_SUBQUERY");' "$file"
+          grep -F 'RW_SCALAR_SUBQUERY' "$file"
+          cargo test --locked -p risingwave_sqlparser --test sqlparser_common -- --exact parse_select_group_by_subquery_suffixes --nocapture 2>&1 | tee "$RUNNER_TEMP/calls.log"
+          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/calls.log"
+          test "$(grep -c 'RW_SCALAR_SUBQUERY' "$RUNNER_TEMP/calls.log")" = 4
+          echo 'Two scalar subqueries in GROUP BY and two standalone references, one parse per occurrence.'
+      - name: Compare grouping lookahead visits on old and new code
+        run: |
+          set -euo pipefail
+          file=src/sqlparser/src/parser.rs
+          probe=src/sqlparser/tests/grouping_visits.rs
+          test ! -e "$probe"
+          trap 'git restore -- "$file"; rm -f "$probe"' EXIT
+          cat > "$probe" <<'TEST'
+          use risingwave_sqlparser::parser::Parser;
+          #[test]
+          fn nested_groups() {
+              for depth in [16, 32, 64, 128] {
+                  let sql = format!("SELECT a FROM t GROUP BY {}a{}", "(".repeat(depth), ")".repeat(depth));
+                  eprintln!("RW_DEPTH={depth}");
+                  let actual = Parser::parse_sql(&sql).unwrap();
+                  assert_eq!(actual, Parser::parse_sql("SELECT a FROM t GROUP BY a").unwrap());
+              }
+          }
+          TEST
+          for rev in 5b7b5317d812cc6ab08b198a0996cf4d936f57c0 HEAD; do
+            git show "$rev:$file" > "$file"
+            python3 - "$file" "$rev" <<'PY'
+          from pathlib import Path
+          import sys
+          path=Path(sys.argv[1])
+          text=path.read_text()
+          start=text.index('    fn starts_grouping_list(')
+          end=text.index('    fn parse_grouping_item(', start)
+          code=text[start:end]
+          assert code.count('match token.token {')==1
+          path.write_text(text[:start]+code.replace('match token.token {', 'eprintln!("RW_VISIT"); match token.token {')+text[end:])
+          PY
+            RUST_MIN_STACK=16777216 cargo test --locked -p risingwave_sqlparser --test grouping_visits -- --nocapture >"$RUNNER_TEMP/$rev.log" 2>&1 || { tail -40 "$RUNNER_TEMP/$rev.log"; exit 1; }
+            python3 - "$rev" "$RUNNER_TEMP/$rev.log" <<'PY'
+          import collections, sys
+          counts=collections.Counter()
+          for line in open(sys.argv[2]):
+              if line.startswith('RW_DEPTH='):
+                  depth=int(line.split('=')[1])
+              if line.strip()=='RW_VISIT':
+                  counts[depth]+=1
+          print('LOOKAHEAD',sys.argv[1],dict(counts))
+          assert counts=={d:(2*d if sys.argv[1]=='HEAD' else d*(d+1)) for d in (16,32,64,128)}
+          PY
+          done
+      - name: Confirm temporary probes left no source changes
+        run: git diff --exit-code HEAD -- src
       - name: Replay aggregate and DISTINCT ON snapshots separately
-        if: success() || failure() && steps.parser.outcome == 'failure'
+        if: success() && steps.rustcache.outputs.cache-hit == 'true'
         run: |
           set -euo pipefail
           cmd=(cargo test --locked -p risingwave_planner_test --test planner_test_runner)
@@ -76,39 +136,3 @@ jobs:
           assert 'GROUP BY' in got[pos+2]['planner_error']
           print('Confirmed existing',len(old),'plans and four new GROUP BY cases')
           PY
-      - name: Full parser suite
-        run: cargo test --locked -p risingwave_sqlparser
-      - name: Count subquery parses in the suffix cases on a temporary instrumented copy
-        run: |
-          file=src/sqlparser/src/parser.rs
-          cp "$file" "$RUNNER_TEMP/parsed.rs"
-          trap 'cp "$RUNNER_TEMP/parsed.rs" "$file"' EXIT
-          sed -i '/^[ ]*Expr::Subquery(Box::new(self.parse_query()?))$/i\                    eprintln!("RW_SCALAR_SUBQUERY");' "$file"
-          grep -F 'RW_SCALAR_SUBQUERY' "$file"
-          cargo test --locked -p risingwave_sqlparser --test sqlparser_common -- --exact parse_select_group_by_subquery_suffixes --nocapture 2>&1 | tee "$RUNNER_TEMP/calls.log"
-          grep -F '1 passed; 0 failed' "$RUNNER_TEMP/calls.log"
-          test "$(grep -c 'RW_SCALAR_SUBQUERY' "$RUNNER_TEMP/calls.log")" = 4
-          echo 'Two scalar subqueries in GROUP BY and two standalone references, one parse per occurrence.'
-      - name: Preserve generated changes and show checked files
-        if: always()
-        run: |
-          git diff --stat HEAD -- src proto e2e_test Cargo.toml Cargo.lock
-          git diff --binary HEAD -- src proto e2e_test Cargo.toml Cargo.lock > "$RUNNER_TEMP/verified-14708.patch"
-          echo BEGIN-PATCH
-          gzip -n -c "$RUNNER_TEMP/verified-14708.patch" | base64 -w 3300 | sed 's/^/RW-PATCH /'
-          echo END-PATCH
-          git diff --check "$BASE" -- src proto e2e_test Cargo.toml Cargo.lock
-          git diff --name-only "$BASE" -- src proto e2e_test Cargo.toml Cargo.lock | while read -r f; do echo "FILE $(git hash-object "$f") $f"; done
-          df -h .
-      - uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: corrected-14708
-          path: ${{ runner.temp }}/verified-14708.patch
-          if-no-files-found: error
-      - uses: actions/cache/save@v4
-        if: always() && steps.rustcache.outcome == 'success' && steps.rustcache.outputs.cache-hit != 'true'
-        continue-on-error: true
-        with:
-          path: target
-          key: ${{ steps.rustcache.outputs.cache-primary-key }}
