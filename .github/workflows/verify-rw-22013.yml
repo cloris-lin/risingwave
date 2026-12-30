@@ -1,0 +1,92 @@
+name: Check SESSION constructor dispatch
+on:
+  push:
+    branches: ['verify/28609-session-constructor']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'cloris-lin/risingwave'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '5'
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '4'
+      BASE: 23762eff81750c1fc4440cbc9d1d7e329c82b024
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 24
+          persist-credentials: false
+      - name: Prepare the pinned toolchain and native dependencies
+        run: |
+          set -euo pipefail
+          df -h .
+          sudo apt-get -o Acquire::Retries=3 update -qq
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends protobuf-compiler libprotobuf-dev lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
+          protoc --version
+          rustup toolchain install nightly-2026-11-23 --profile minimal --component rustfmt
+          rustc --version
+          git diff --check "$BASE" HEAD -- src proto e2e_test Cargo.toml Cargo.lock
+          git diff --name-only -z "$BASE" HEAD -- '*.rs' | xargs -0 -r rustfmt --edition 2024 --config skip_children=true --check
+      - uses: actions/cache/restore@v4
+        id: rustcache
+        with:
+          path: target
+          key: rw-28609-session-v1
+      - name: Regression for cached, extended and evicted sessions
+        run: |
+          cargo test --locked -p risingwave_expr_impl --lib window_function | tee "$RUNNER_TEMP/window.log"
+          grep -F 'test_session_aggregate_skips_recomputation ... ok' "$RUNNER_TEMP/window.log"
+          grep -F 'test_session_cached_output_counted_in_heap_size ... ok' "$RUNNER_TEMP/window.log"
+      - name: Run every expression implementation test
+        run: |
+          cargo test --locked -p risingwave_expr_impl --lib | tee "$RUNNER_TEMP/expr.log"
+          grep -F '210 passed; 0 failed' "$RUNNER_TEMP/expr.log"
+      - name: Verify the regression test detects an intentionally bypassed cache
+        run: |
+          file=src/expr/impl/src/window_function/aggregate.rs
+          cp "$file" "$RUNNER_TEMP/tested.rs"
+          trap 'cp "$RUNNER_TEMP/tested.rs" "$file"' EXIT
+          test "$(grep -Fc '&& *cached_len == len' "$file")" = 1
+          sed -i 's/\&\& \*cached_len == len/\&\& *cached_len == len \&\& false/' "$file"
+          if cargo test --locked -p risingwave_expr_impl --lib test_session_aggregate_skips_recomputation > "$RUNNER_TEMP/negative.log" 2>&1; then
+            echo "cache regression was not detected"
+            exit 1
+          fi
+          grep -F 'test_session_aggregate_skips_recomputation ... FAILED' "$RUNNER_TEMP/negative.log"
+          grep -E 'left: 3$' "$RUNNER_TEMP/negative.log"
+          grep -E 'right: 2$' "$RUNNER_TEMP/negative.log"
+          echo 'Negative control detected recomputation at the first cache hit, as expected.'
+      - name: Verify the counting test catches lost session dispatch
+        run: |
+          file=src/expr/impl/src/window_function/aggregate.rs
+          git diff --exit-code HEAD -- "$file"
+          cp "$file" "$RUNNER_TEMP/dispatch.rs"
+          trap 'cp "$RUNNER_TEMP/dispatch.rs" "$file"' EXIT
+          test "$(grep -Fc 'if matches!(call.frame.bounds, FrameBounds::Session(_))' "$file")" = 1
+          sed -i 's/if matches!(call.frame.bounds, FrameBounds::Session(_))/if false \&\& matches!(call.frame.bounds, FrameBounds::Session(_))/' "$file"
+          code=0
+          cargo test --locked -p risingwave_expr_impl --lib test_session_aggregate_skips_recomputation > "$RUNNER_TEMP/dispatch.log" 2>&1 || code=$?
+          tail -35 "$RUNNER_TEMP/dispatch.log"
+          test "$code" = 101
+          grep -F 'test_session_aggregate_skips_recomputation ... FAILED' "$RUNNER_TEMP/dispatch.log"
+          grep -F 'assertion ' "$RUNNER_TEMP/dispatch.log"
+          echo 'Negative control detected bypassed SESSION dispatch.'
+      - name: Verify tested source was restored
+        run: |
+          git diff --exit-code HEAD -- src
+          git hash-object src/expr/impl/src/window_function/aggregate.rs
+      - uses: actions/cache/save@v4
+        if: always() && steps.rustcache.outcome == 'success' && steps.rustcache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        with:
+          path: target
+          key: ${{ steps.rustcache.outputs.cache-primary-key }}
