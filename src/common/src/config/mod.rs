@@ -167,6 +167,8 @@ impl RwConfig {
 pub mod default {
 
     pub mod developer {
+        use std::num::NonZeroUsize;
+
         use crate::config::streaming::CacheRefillPolicy;
 
         pub fn meta_cached_traces_num() -> u32 {
@@ -443,6 +445,10 @@ pub mod default {
 
         pub fn iceberg_sink_write_parquet_max_row_group_rows() -> usize {
             100_000
+        }
+
+        pub fn materialize_cache_lookup_concurrency() -> NonZeroUsize {
+            NonZeroUsize::new(10).unwrap()
         }
 
         pub fn materialize_force_overwrite_on_no_check() -> bool {
@@ -900,6 +906,18 @@ pub mod tests {
             duplicate field `compute_client_config`
         "#]]
         .assert_eq(&config.to_string());
+    }
+
+    #[test]
+    fn test_materialize_cache_lookup_concurrency() {
+        let key = "streaming.developer.materialize_cache_lookup_concurrency";
+        let defaults = RwConfig::default().streaming.developer;
+        assert_eq!(defaults.materialize_cache_lookup_concurrency.get(), 10);
+
+        let config: RwConfig = toml::from_str(&format!("{key} = 20")).unwrap();
+        let developer = config.streaming.developer;
+        assert_eq!(developer.materialize_cache_lookup_concurrency.get(), 20);
+        assert!(toml::from_str::<RwConfig>(&format!("{key} = 0")).is_err());
     }
 
     #[test]

@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use std::collections::HashSet;
+use std::num::NonZeroUsize;
 use std::ops::Deref as _;
 
 use bytes::Bytes;
@@ -42,6 +43,7 @@ pub struct MaterializeCache {
     version_column_indices: Vec<u32>,
     conflict_behavior: ConflictBehavior,
     toastable_column_indices: Option<Vec<usize>>,
+    lookup_concurrency: NonZeroUsize,
     metrics: MaterializeCacheMetrics,
 }
 
@@ -83,6 +85,7 @@ impl MaterializeCache {
         version_column_indices: Vec<u32>,
         conflict_behavior: ConflictBehavior,
         toastable_column_indices: Option<Vec<usize>>,
+        lookup_concurrency: NonZeroUsize,
         materialize_cache_metrics: MaterializeCacheMetrics,
     ) -> Option<Self> {
         match conflict_behavior {
@@ -104,6 +107,7 @@ impl MaterializeCache {
             version_column_indices,
             conflict_behavior,
             toastable_column_indices,
+            lookup_concurrency,
             metrics: materialize_cache_metrics,
         })
     }
@@ -373,7 +377,9 @@ impl MaterializeCache {
             });
         }
 
-        let mut buffered = stream::iter(futures).buffer_unordered(10).fuse();
+        let mut buffered = stream::iter(futures)
+            .buffer_unordered(self.lookup_concurrency.get())
+            .fuse();
         while let Some(result) = buffered.next().await {
             let (key, row) = result?;
             if row.is_some() {

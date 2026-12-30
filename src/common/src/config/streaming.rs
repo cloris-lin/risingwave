@@ -271,6 +271,11 @@ pub struct StreamingDeveloperConfig {
     #[serde(default = "default::developer::iceberg_sink_write_parquet_max_row_group_rows")]
     pub iceberg_sink_write_parquet_max_row_group_rows: usize,
 
+    /// Maximum concurrent point reads per Materialize actor on cache misses. Must be positive.
+    /// Higher values can increase storage load across actors.
+    #[serde(default = "default::developer::materialize_cache_lookup_concurrency")]
+    pub materialize_cache_lookup_concurrency: NonZeroUsize,
+
     /// When enabled, materialized views using default `NoCheck` conflict behavior will be forced
     /// to use `Overwrite`. Useful to avoid propagating inconsistent changelog downstream.
     #[serde(default = "default::developer::materialize_force_overwrite_on_no_check")]
