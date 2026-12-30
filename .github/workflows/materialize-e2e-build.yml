@@ -1,0 +1,68 @@
+name: Materialize v3.1.0 E2E binary
+on:
+  push:
+    branches: ['verify/materialize-e2e-binary-v310']
+permissions:
+  contents: read
+jobs:
+  verify:
+    if: github.repository == 'cloris-lin/risingwave'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_PROFILE_DEV_DEBUG_ASSERTIONS: 'false'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_INCREMENTAL: '0'
+      CARGO_NET_RETRY: '5'
+      CARGO_TERM_COLOR: never
+      CARGO_BUILD_JOBS: '4'
+      BASE: 45baf6460ea942e4ff57a5aa057d5b8db7f3b563
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 8
+          persist-credentials: false
+      - name: Prepare the pinned toolchain and native dependencies
+        run: |
+          set -euo pipefail
+          df -h .
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 update -qq
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 install -y --no-install-recommends protobuf-compiler libprotobuf-dev lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
+          protoc --version
+          rustup toolchain install nightly-2026-06-11 --profile minimal --component rustfmt
+          rustc --version
+          git diff --stat "$BASE" HEAD -- src proto e2e_test Cargo.toml Cargo.lock
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: target
+          key: rw-cdc-binary-310-${{ github.run_id }}
+          restore-keys: rw-cdc-binary-310-
+      - name: Build the uninstrumented fork on v3.1.0
+        run: |
+          git rev-parse HEAD^
+          test "$(git rev-parse HEAD^)" = "431ce58b6633ced5e447366fabdbdbb798e2f792"
+          cargo build --locked -p risingwave_cmd_all --no-default-features --features rw-static-link --bin risingwave
+          ls -lh target/debug/risingwave
+          ldd target/debug/risingwave
+          target/debug/risingwave single_node --help
+          cd target/debug
+          sha256sum risingwave > risingwave.sha256
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rw-cdc-v310
+          if-no-files-found: error
+          retention-days: 7
+          path: |
+            target/debug/risingwave
+            target/debug/risingwave.sha256
+      - uses: actions/cache/save@v4
+        if: failure() && steps.cache.outcome == 'success'
+        continue-on-error: true
+        with:
+          path: target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
