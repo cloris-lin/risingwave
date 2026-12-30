@@ -1,0 +1,80 @@
+name: Materialize e2e PG CDC v3.1.0
+on:
+  push:
+    branches: ['verify/materialize-e2e-20261231']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  measure:
+    if: github.repository == 'cloris-lin/risingwave'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        limit: [10, 20, 40]
+        sample: [1, 2, 3]
+    env:
+      MODE: e2e
+      SAMPLE: ${{ matrix.sample }}
+      LIMIT: ${{ matrix.limit }}
+      USE_MINIO: '1'
+      ROWS: '311000'
+      RW_TELEMETRY_ENABLED: 'false'
+      RUST_BACKTRACE: '1'
+      RUST_LOG: warn
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: rw-cdc-v310
+          run-id: 52794735578
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/binary
+      - name: Verify uninstrumented binary
+        run: cd "$RUNNER_TEMP/binary" && sha256sum -c risingwave.sha256
+      - uses: actions/download-artifact@v4
+        with:
+          name: local-objectstore
+          run-id: 52795465382
+          github-token: ${{ github.token }}
+          path: ${{ runner.temp }}/objectstore
+      - name: Measure PostgreSQL CDC to PostgreSQL upsert with Hummock
+        shell: bash
+        run: |
+          set -euo pipefail
+          source e2e/env.sh
+          python3 -u e2e/run.py
+      - name: Report trial
+        if: always()
+        run: |
+          if test -s "$RUNNER_TEMP/evidence/summary.json"; then
+            python3 - "$RUNNER_TEMP/evidence/summary.json" >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json,sys
+          d=json.load(open(sys.argv[1]))
+          print('### PostgreSQL CDC to PostgreSQL upsert')
+          print('| Measure | Value |')
+          print('|---|---:|')
+          for key,value in d.items():
+              if not isinstance(value,(dict,list)):
+                  print(f'| {key} | {value} |')
+          PY
+          fi
+      - name: Diagnose trial failures
+        if: failure()
+        run: |
+          for f in "$RUNNER_TEMP"/{seed,delete}.log "$RUNNER_TEMP"/rw-env.*/{postgres,minio}.log; do
+            if [ -f "$f" ]; then
+              echo "== $f"
+              tail -90 "$f" | cut -c1-750
+            fi
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pg-cdc-e2e-${{ matrix.limit }}-${{ matrix.sample }}
+          path: ${{ runner.temp }}/evidence/
+          if-no-files-found: ignore
