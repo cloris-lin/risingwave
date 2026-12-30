@@ -28,6 +28,7 @@ jobs:
       - name: Prepare the pinned toolchain and native dependencies
         run: |
           set -euo pipefail
+          test "$(git hash-object src/expr/impl/src/window_function/aggregate.rs)" = cbddbf17dd8638118636d9a9edaeeb196a2430f7
           df -h .
           sudo apt-get -o Acquire::Retries=3 update -qq
           sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends protobuf-compiler libprotobuf-dev lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
@@ -83,7 +84,8 @@ jobs:
       - name: Verify tested source was restored
         run: |
           git diff --exit-code HEAD -- src
-          git hash-object src/expr/impl/src/window_function/aggregate.rs
+          test "$(git hash-object src/expr/impl/src/window_function/aggregate.rs)" = cbddbf17dd8638118636d9a9edaeeb196a2430f7
+          echo 'Confirmed original candidate after both controls.'
       - uses: actions/cache/save@v4
         if: always() && steps.rustcache.outcome == 'success' && steps.rustcache.outputs.cache-hit != 'true'
         continue-on-error: true
