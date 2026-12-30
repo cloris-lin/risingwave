@@ -25,13 +25,17 @@ jobs:
         with:
           fetch-depth: 8
           persist-credentials: false
-      - name: Prepare the pinned toolchain and native dependencies
+      - name: Install native dependencies with bounded retries
+        timeout-minutes: 5
         run: |
           set -euo pipefail
           df -h .
-          sudo apt-get -o Acquire::Retries=3 update -qq
-          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends protobuf-compiler libprotobuf-dev lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o DPkg::Lock::Timeout=60 update -qq
+          sudo apt-get -o Acquire::Retries=2 -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o DPkg::Lock::Timeout=60 install -y --no-install-recommends protobuf-compiler libprotobuf-dev lld libsasl2-dev libblas-dev liblapack-dev libomp-dev libzstd-dev python3-yaml
           protoc --version
+      - name: Install the pinned nightly and rustfmt
+        timeout-minutes: 5
+        run: |
           rustup toolchain install nightly-2026-11-23 --profile minimal --component rustfmt
           rustc --version
           git diff --stat "$BASE" HEAD -- src proto e2e_test Cargo.toml Cargo.lock
